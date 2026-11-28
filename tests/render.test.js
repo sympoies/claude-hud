@@ -4,6 +4,7 @@ import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { renderLines } from '../src/render/index.ts';
 import { mergeConfig } from '../src/config.ts';
 import { setLanguage } from '../src/i18n/index.ts';
@@ -133,9 +134,9 @@ test('remaining usage drains the bar by capacity left in both layouts', () => {
   const config = { display: { usageValue: 'remaining' } };
   assert.equal(
     lines(ctx({ usageData: data, config }))[1],
-    'Context █████░░░░░ 45% │ Usage ████████░░ 75% (resets in 1h 30m) | Weekly ██░░░░░░░░ 15% (resets in 2d 2h)',
+    'Context █████░░░░░ 45% │ Usage ████████░░ 75% left (resets in 1h 30m) | Weekly ██░░░░░░░░ 15% left (resets in 2d 2h)',
   );
-  assert.match(lines(ctx({ usageData: data, config: compact(config) }))[0], /████████░░ 75% \(1h 30m \/ 5h\) \| Weekly ██░░░░░░░░ 15%/);
+  assert.match(lines(ctx({ usageData: data, config: compact(config) }))[0], /████████░░ 75% left \(1h 30m \/ 5h\) \| Weekly ██░░░░░░░░ 15% left/);
   assert.match(lines(ctx({ usageData: data }))[1], /Usage ███░░░░░░░ 25% .* Weekly █████████░ 85%/, 'percent mode still fills by used');
 });
 
@@ -154,7 +155,7 @@ test('remaining usage colours the number and bar by the capacity left', () => {
   for (const layout of [{}, compact(), { display: { usageCompact: true } }]) {
     for (const [used, band, cells] of bands) {
       const line = raw(ctx({ usageData: usage({ fiveHour: used }), config: { ...layout, ...config, display: { ...layout.display, ...config.display } } })).join('\n');
-      const left = `${METER[band]}${100 - used}%\x1b[0m`;
+      const left = `${METER[band]}${100 - used}% left\x1b[0m`;
       assert.ok(line.includes(left), `${band}: ${JSON.stringify(line)}`);
       if (!layout.display?.usageCompact) assert.ok(line.includes(`${METER[band]}${'█'.repeat(cells)}\x1b[2m${'░'.repeat(10 - cells)}\x1b[0m`), `${band} bar`);
     }
@@ -166,7 +167,35 @@ test('remaining usage colours the number and bar by the capacity left', () => {
 test('remaining usage keeps the pace marker in the pace colour', () => {
   const data = usage({ fiveHour: 70, fiveHourResetAt: from(2.5 * HOUR) });
   const line = raw(ctx({ usageData: data, config: { display: { usageValue: 'remaining', usagePace: true } } })).join('\n');
-  assert.ok(line.includes(`${METER.low}30%\x1b[0m ${RED}▲`), JSON.stringify(line));
+  assert.ok(line.includes(`${METER.low}30% left\x1b[0m ${RED}▲`), JSON.stringify(line));
+});
+
+test('remaining usage says left and keeps an exhausted window and its neighbour visible', () => {
+  const config = { display: { usageValue: 'remaining', sevenDayThreshold: 0 } };
+  assert.equal(
+    lines(ctx({ usageData: usage({ fiveHour: 100, sevenDay: 25 }), config }))[1],
+    'Context █████░░░░░ 45% │ Usage ░░░░░░░░░░ 0% left ⚠ Limit reached (resets in 1h 30m) | Weekly ████████░░ 75% left (resets in 2d 2h)',
+  );
+  assert.equal(
+    lines(ctx({ usageData: usage({ fiveHour: 40, sevenDay: 100 }), config }))[1],
+    'Context █████░░░░░ 45% │ Usage ██████░░░░ 60% left (resets in 1h 30m) | Weekly ░░░░░░░░░░ 0% left ⚠ Limit reached (resets in 2d 2h)',
+  );
+  for (const [fiveHour, sevenDay, left] of [[100, 25, '75% left'], [40, 100, '60% left']]) {
+    const data = usage({ fiveHour, sevenDay });
+    const compactLine = lines(ctx({ usageData: data, config: compact(config) }))[0];
+    assert.ok(compactLine.includes('0% left ⚠ Limit reached') && compactLine.includes(left), compactLine);
+    const text = lines(ctx({ usageData: data, config: { display: { ...config.display, usageCompact: true } } }))[1];
+    assert.ok(text.includes('0% left ⚠ Limit reached') && text.includes(left) && !text.includes('Weekly'), text);
+  }
+  assert.ok(raw(ctx({ usageData: usage({ fiveHour: 100 }), config })).join('\n').includes('\x1b[38;2;99;119;119m0% left'), 'an empty window is gray');
+  assert.match(lines(ctx({ usageData: usage({ fiveHour: 100 }) }))[1], /Usage ⚠ Limit reached/, 'percent mode keeps the limit notice');
+});
+
+test('the standard host configuration labels quota as left without touching the context text', () => {
+  const host = JSON.parse(readFileSync(new URL('../docs/host-config.json', import.meta.url), 'utf8'));
+  const [, line] = lines(ctx({ config: host, usageData: usage({ fiveHour: 20, sevenDay: 10 }) }));
+  assert.match(line, /^Context █████░░░░░ 45% │ /, 'context stays a used percentage with no " left"');
+  assert.match(line, /Usage ████████░░ 80% left .* Weekly █████████░ 90% left/);
 });
 
 test('an unknown quota keeps an empty bar in either value mode', () => {

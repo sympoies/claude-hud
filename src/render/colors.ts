@@ -185,7 +185,8 @@ export function formatQuotaPercent(
   const displayPercent = mode === 'remaining' ? Math.max(0, 100 - percent) : percent;
   // The marker takes the pace's own colour, which the percent band may outrank.
   const marker = isPaceAlert(pace) ? ` ${colorize('▲', getQuotaColor(0, colors, pace))}` : '';
-  return `${color}${displayPercent}%${RESET}${marker}`;
+  const suffix = mode === 'remaining' ? ' left' : '';
+  return `${color}${displayPercent}%${suffix}${RESET}${marker}`;
 }
 
 /**

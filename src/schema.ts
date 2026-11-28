@@ -50,7 +50,7 @@ export const DESCRIPTIONS: Record<string, string> = {
   "display.showDuration": "Show how long the session has been running, e.g. `⏱️ 5m`",
   "display.showSpeed": "Show the latest response's output speed `out: 42.1 tok/s`",
   "display.showUsage": "Show Claude subscriber usage limits when available",
-  "display.usageValue": "Usage display format (`25%` used, or `75%` remaining with a bar that drains as quota is used)",
+  "display.usageValue": "Usage display format (`25%` used, or `75% left` with a bar that drains as quota is used)",
   "display.usageBarEnabled": "Display usage as visual bar instead of text",
   "display.usageCompact": "Display usage in a shorter text form such as `5h: 25% (1h 30m)`; takes precedence over `display.usageBarEnabled`",
   "display.showResetLabel": "Show the `resets in` prefix before usage countdowns",

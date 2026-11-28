@@ -34,6 +34,13 @@ configuration or offered upstream without changing its meaning.
   empty), matching the maintainer's companion capacity meter. It replaces the
   used-share colours and `colors.usage*` in this mode only. The pace marker
   keeps its own colour.
+- Exhaustion: the single-line limit notice is not used. An exhausted window
+  stays visible as `0% left` with its warning and reset time, and the other
+  window keeps its own number, so no remaining capacity is hidden. Percentages
+  in this mode carry a ` left` suffix; the `Context N%` text is untouched, as
+  consumers read it as used. See
+  [docs/cross-harness-status.md](docs/cross-harness-status.md) for the
+  matching native Codex preset.
 
 ## Host statusline wiring
 

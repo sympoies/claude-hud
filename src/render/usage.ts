@@ -25,7 +25,10 @@ function formatWindow(f: Frame, layout: Layout, w: UsageWindow, align: LabelAlig
   const display = f.config?.display;
   const colors = f.config?.colors;
   const timeFormat = display?.timeFormat ?? 'relative';
-  const percent = formatQuotaPercent(w.percent, colors, display?.usageValue ?? 'percent', w.pace);
+  const remaining = display?.usageValue === 'remaining';
+  // Remaining mode keeps an exhausted window's `0% left`, so it carries its own warning.
+  const exhausted = remaining && w.percent === 100 ? ` ${critical(`⚠ ${t('status.limitReached')}`, colors)}` : '';
+  const percent = formatQuotaPercent(w.percent, colors, display?.usageValue ?? 'percent', w.pace) + exhausted;
   const reset = formatWindowTime(w.resetAt, w.windowMs, timeFormat, wallClock(display), f.now);
 
   if (display?.usageCompact) {
@@ -95,7 +98,7 @@ export function usageParts(f: Frame, layout: Layout, align: LabelAlign = {}): st
     durationLabel: '7d',
   }, align));
 
-  if (isLimitReached(usage)) {
+  if (isLimitReached(usage) && display?.usageValue !== 'remaining') {
     const notice = limitNotice(f);
     return withBalance([compact || display?.usageCompact ? notice : withLabel(notice), ...scoped]);
   }
