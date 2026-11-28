@@ -1,5 +1,6 @@
-import * as fs from 'node:fs';
 import type { TranscriptData } from './types.js';
 export declare function parseTranscript(transcriptPath: string): Promise<TranscriptData>;
-export declare function _setCreateReadStreamForTests(impl: typeof fs.createReadStream | null): void;
+export declare function _setTranscriptCacheLimitsForTests(limits: {
+    maxTotalBytes: number;
+} | null): void;
 //# sourceMappingURL=transcript.d.ts.map
