@@ -29,6 +29,8 @@ Claude Code → stdin JSON → parse → render lines → stdout → Claude Code
            ↘ transcript_path → parse JSONL → tools/agents/todos
 ```
 
+**Transcript cost**: `transcript.ts` parses the JSONL incrementally. It keeps the derived parser state in a per-transcript cache under the HUD plugin directory (`transcript-cache/`), together with the byte offset of the last complete line, and a refresh reads only the bytes appended since. A truncated, rotated, rewritten or corrupt file, or a cache version change, rebuilds from byte zero. An unfinished last line is never committed. Entries are private (0600), written atomically, bounded in total size, and swept when their transcript disappears.
+
 **Key insight**: The statusline is invoked by Claude Code after each interaction (new assistant message, `/compact` finishing, permission-mode changes, vim-mode toggles), debounced at 300ms — not on a fixed polling loop. Each invocation:
 1. Receives JSON via stdin (model, context, tokens - native accurate data)
 2. Parses the transcript JSONL file for tools, agents, and todos
