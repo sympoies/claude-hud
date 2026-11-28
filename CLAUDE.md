@@ -1,5 +1,9 @@
 # CLAUDE.md
 
+Repository-wide fork and safety policy lives in [`AGENTS.md`](AGENTS.md); this
+file and [`ARCHITECTURE.md`](ARCHITECTURE.md) remain the build and architecture
+reference inherited from the upstream project.
+
 Claude HUD is a Claude Code plugin: a [status line](https://code.claude.com/docs/en/statusline) command that prints a two-line HUD (model, project, git, context, usage), plus opt-in lines for tools, agents, todos, and more.
 
 ## Commands
