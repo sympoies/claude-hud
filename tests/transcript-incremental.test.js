@@ -318,6 +318,38 @@ test('rotation to a new file at the same path rebuilds from the new file', async
   });
 });
 
+// An early record rewritten in place, with the bytes just before the old end of
+// file left exactly as they were and the file then grown, still has to show what
+// a full parse shows.
+for (const [name, bulkBytes] of [['small', 10_000], ['large', 3 * 1024 * 1024]]) {
+  test(`an early rewrite that leaves the tail intact rebuilds (${name} file)`, async () => {
+    await withEnv(async ({ dir }) => {
+      const file = path.join(dir, `prefix-rewrite-${name}.jsonl`);
+      const first = line({
+        type: 'assistant',
+        timestamp: iso(1),
+        message: { id: 'msg-first', usage: { input_tokens: 100, output_tokens: 1 } },
+      });
+      const bulk = line({ type: 'user', timestamp: iso(2), message: { content: 'y'.repeat(bulkBytes) } });
+      const compaction = line({
+        type: 'system',
+        subtype: 'compact_boundary',
+        timestamp: iso(3),
+        compactMetadata: { trigger: 'auto', postTokens: 5 },
+      });
+
+      fs.writeFileSync(file, first + bulk);
+      const inode = fs.statSync(file).ino;
+      assert.equal((await parseTranscript(file)).sessionTokens.inputTokens, 100);
+
+      fs.writeFileSync(file, first.replace('"input_tokens":100', '"input_tokens":900') + bulk + compaction);
+      assert.equal(fs.statSync(file).ino, inode);
+      const result = await assertMatchesFresh(file, 'after rewriting the first record');
+      assert.equal(result.sessionTokens.inputTokens, 900);
+    });
+  });
+}
+
 test('a corrupt cache file rebuilds from the transcript', async () => {
   await withEnv(async ({ dir, cacheDir }) => {
     const file = path.join(dir, 'corrupt.jsonl');
@@ -408,5 +440,64 @@ test('sweeping keeps the cache under its size bound, dropping the least recently
     assert.ok(total <= Math.floor(one * 2.5), `cache holds ${total} bytes`);
     // The entry just written is the most recently used and must survive.
     await assertMatchesFresh(files[2], 'newest entry still usable');
+  });
+});
+
+test('a symlinked cache directory is refused and nothing outside it is touched', async () => {
+  await withEnv(async ({ dir, cacheDir }) => {
+    const outside = path.join(dir, 'outside');
+    const sentinel = path.join(outside, 'unrelated.json');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(sentinel, 'keep');
+    fs.chmodSync(sentinel, 0o644);
+    fs.chmodSync(outside, 0o755);
+    fs.mkdirSync(path.dirname(cacheDir), { recursive: true });
+    fs.symlinkSync(outside, cacheDir);
+
+    const file = path.join(dir, 'linked.jsonl');
+    fs.writeFileSync(file, turns(0, 5, 0));
+    await assertMatchesFresh(file, 'with the cache directory replaced by a link');
+    fs.appendFileSync(file, turn(5, 0));
+    await assertMatchesFresh(file, 'after an append');
+
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep');
+    assert.deepEqual(fs.readdirSync(outside), ['unrelated.json']);
+    assert.equal(fs.statSync(sentinel).mode & 0o777, 0o644);
+    assert.equal(fs.statSync(outside).mode & 0o777, 0o755);
+  });
+});
+
+test('a symlinked sweep marker is not written through', async () => {
+  await withEnv(async ({ dir, cacheDir }) => {
+    const file = path.join(dir, 'marker.jsonl');
+    fs.writeFileSync(file, turns(0, 3, 0));
+    await parseTranscript(file);
+
+    const sentinel = path.join(dir, 'sentinel.txt');
+    fs.writeFileSync(sentinel, 'keep');
+    const old = new Date(Date.now() - 24 * 3600 * 1000);
+    fs.utimesSync(sentinel, old, old);
+    const marker = path.join(cacheDir, '.swept');
+    fs.rmSync(marker);
+    fs.symlinkSync(sentinel, marker);
+
+    fs.appendFileSync(file, turn(3, 0));
+    await assertMatchesFresh(file, 'with the marker replaced by a link');
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep');
+  });
+});
+
+test('an entry larger than the whole cache budget is not kept', async () => {
+  await withEnv(async ({ dir, cacheDir }) => {
+    const file = path.join(dir, 'oversized.jsonl');
+    fs.writeFileSync(file, turns(0, 5, 0));
+    _setTranscriptCacheLimitsForTests({ maxTotalBytes: 100 });
+
+    await parseTranscript(file);
+    fs.appendFileSync(file, turn(5, 0));
+    await parseTranscript(file);
+    assert.deepEqual(fs.readdirSync(cacheDir).filter((name) => name.endsWith('.json')), []);
+
+    await assertMatchesFresh(file, 'the parsed data is still returned');
   });
 });

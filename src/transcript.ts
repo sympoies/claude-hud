@@ -180,9 +180,9 @@ interface CachedTranscriptPosition extends TranscriptIdentity {
   // End of the last complete line folded into `data`. Anything after it, up to
   // `size`, is an unfinished line and is read again on the next refresh.
   offset: number;
-  // Hash of the bytes just before `offset`; a different value means the file was
-  // rewritten rather than appended to.
-  tailHash: string;
+  // Hash of the bytes before `offset` (see hashPrefix); a different value means
+  // the file was rewritten rather than appended to.
+  verifyHash: string;
 }
 
 interface TranscriptCacheFile {
@@ -194,7 +194,7 @@ interface TranscriptCacheFile {
   data: SerializedParserState;
 }
 
-const TRANSCRIPT_CACHE_VERSION = 19;
+const TRANSCRIPT_CACHE_VERSION = 20;
 const MCP_TOOL_NAME_PATTERN = /^mcp__(.+?)__(.+)$/;
 const ACTIVITY_NAME_MAX_LEN = 64;
 const MESSAGE_ID_MAX_LEN = 128;
@@ -225,7 +225,10 @@ const MAX_AGENT_STATE = 256;
 const MAX_QUEUE_COMPLETIONS = 256;
 
 const READ_CHUNK_BYTES = 1024 * 1024;
-const TAIL_HASH_WINDOW_BYTES = 4096;
+// A prefix up to this size is verified in full; a longer one by sampled windows.
+const FULL_VERIFY_MAX_BYTES = 1024 * 1024;
+const VERIFY_WINDOW_BYTES = 4096;
+const VERIFY_SAMPLE_WINDOWS = 16;
 const CACHE_HEAD_READ_BYTES = 8192;
 const SWEEP_MARKER = '.swept';
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
@@ -445,18 +448,41 @@ function readAt(fd: number, buffer: Buffer, position: number): number {
   return filled;
 }
 
-function hashBytesBefore(fd: number, end: number): string | null {
-  const length = Math.min(end, TAIL_HASH_WINDOW_BYTES);
-  const window = Buffer.alloc(length);
+/**
+ * Fingerprint of the first `end` bytes, used to tell an append from a rewrite.
+ *
+ * Reading the whole of a large transcript would give back the cost this cache
+ * removes, so past FULL_VERIFY_MAX_BYTES the fingerprint covers evenly spaced
+ * windows, the first and the last among them. Claude Code appends to a
+ * transcript; a rewrite that leaves every sampled window of a large file intact
+ * is not detected, which is the accepted limit of this check.
+ */
+function hashPrefix(fd: number, end: number): string | null {
+  const windows: Array<[start: number, length: number]> = [];
+  if (end <= FULL_VERIFY_MAX_BYTES) {
+    windows.push([0, end]);
+  } else {
+    const span = end - VERIFY_WINDOW_BYTES;
+    for (let index = 0; index < VERIFY_SAMPLE_WINDOWS; index += 1) {
+      windows.push([Math.floor((span * index) / (VERIFY_SAMPLE_WINDOWS - 1)), VERIFY_WINDOW_BYTES]);
+    }
+  }
+
+  const hash = createHash('sha256');
+  const buffer = Buffer.alloc(Math.min(Math.max(end, 1), FULL_VERIFY_MAX_BYTES));
   try {
-    if (readAt(fd, window, end - length) !== length) {
-      return null;
+    for (const [start, length] of windows) {
+      const window = length === buffer.length ? buffer : buffer.subarray(0, length);
+      if (readAt(fd, window, start) !== length) {
+        return null;
+      }
+      hash.update(window);
     }
   } catch (err) {
-    debug('Failed to read the transcript verification window:', err instanceof Error ? err.message : err);
+    debug('Failed to read the transcript verification windows:', err instanceof Error ? err.message : err);
     return null;
   }
-  return createHash('sha256').update(window).digest('hex');
+  return hash.digest('hex');
 }
 
 function dateToJson(date: Date): SerializedDate {
@@ -701,6 +727,9 @@ function readTranscriptCache(
 ): { position: CachedTranscriptPosition; state: ParserState } | null {
   try {
     const cachePath = getTranscriptCachePath(transcriptPath, os.homedir());
+    if (!fs.lstatSync(path.dirname(cachePath)).isDirectory()) {
+      return null;
+    }
     const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as TranscriptCacheFile;
     const position = parsed.transcript;
     if (
@@ -711,7 +740,7 @@ function readTranscriptCache(
       || typeof position.dev !== 'string'
       || typeof position.ino !== 'string'
       || typeof position.mtimeNs !== 'string'
-      || typeof position.tailHash !== 'string'
+      || typeof position.verifyHash !== 'string'
       || !Number.isSafeInteger(position.size)
       || !Number.isSafeInteger(position.offset)
       || position.offset < 0
@@ -732,8 +761,9 @@ function readTranscriptCache(
  * so the bytes after `position.offset` are all that is new.
  *
  * Size and mtime unchanged is the cheap yes. Otherwise the file was appended to
- * (fine), truncated or rewritten in place (not fine), and the bytes just before
- * the offset tell those apart. A different inode is a rotation.
+ * (fine), truncated or rewritten in place (not fine), and the fingerprint of
+ * the bytes before the offset tells those apart. A different inode is a
+ * rotation.
  */
 function canResume(fd: number, position: CachedTranscriptPosition, current: TranscriptIdentity): boolean {
   if (position.dev !== current.dev || position.ino !== current.ino || current.size < position.offset) {
@@ -744,7 +774,29 @@ function canResume(fd: number, position: CachedTranscriptPosition, current: Tran
     return true;
   }
 
-  return hashBytesBefore(fd, position.offset) === position.tailHash;
+  return hashPrefix(fd, position.offset) === position.verifyHash;
+}
+
+/**
+ * True when `cacheDir` is a real directory of ours, created if missing. A
+ * symlinked or non-directory path is refused outright: the sweep deletes and
+ * stamps files in it, and following a link would do that to files elsewhere.
+ */
+function ensureCacheDir(cacheDir: string): boolean {
+  try {
+    if (!fs.lstatSync(cacheDir, { throwIfNoEntry: false })) {
+      fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    }
+    if (!fs.lstatSync(cacheDir).isDirectory()) {
+      debug('Transcript cache path is not a plain directory: %s', cacheDir);
+      return false;
+    }
+    fs.chmodSync(cacheDir, 0o700);
+  } catch (err) {
+    debug('Transcript cache directory is unusable:', err instanceof Error ? err.message : err);
+    return false;
+  }
+  return true;
 }
 
 function removeQuietly(file: string): void {
@@ -756,7 +808,7 @@ function removeQuietly(file: string): void {
 }
 
 function readCachedTranscriptPath(file: string): string | null {
-  const fd = fs.openSync(file, 'r');
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const head = Buffer.alloc(CACHE_HEAD_READ_BYTES);
     const read = fs.readSync(fd, head, 0, head.length, 0);
@@ -777,15 +829,25 @@ function sweepTranscriptCache(cacheDir: string, keepPath: string): void {
   const marker = path.join(cacheDir, SWEEP_MARKER);
   const now = Date.now();
   try {
-    if (now - fs.statSync(marker).mtimeMs < SWEEP_INTERVAL_MS) {
+    const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+    if (stat && !stat.isFile()) {
+      debug('Transcript cache sweep marker is not a regular file; not sweeping');
       return;
     }
-  } catch {
-    // No marker yet: this is the first sweep.
-  }
-  try {
-    fs.writeFileSync(marker, '', { mode: 0o600 });
-    fs.utimesSync(marker, new Date(now), new Date(now));
+    if (stat && now - stat.mtimeMs < SWEEP_INTERVAL_MS) {
+      return;
+    }
+    // O_NOFOLLOW and no truncation: the marker is only ever touched, never written.
+    const fd = fs.openSync(
+      marker,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    try {
+      fs.futimesSync(fd, new Date(now), new Date(now));
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch (err) {
     debug('Failed to stamp the transcript cache sweep marker:', err instanceof Error ? err.message : err);
     return;
@@ -795,7 +857,7 @@ function sweepTranscriptCache(cacheDir: string, keepPath: string): void {
   for (const name of fs.readdirSync(cacheDir)) {
     const file = path.join(cacheDir, name);
     try {
-      const stat = fs.statSync(file);
+      const stat = fs.lstatSync(file);
       if (!stat.isFile() || name === SWEEP_MARKER) {
         continue;
       }
@@ -844,11 +906,8 @@ function writeTranscriptCache(
   try {
     const cachePath = getTranscriptCachePath(transcriptPath, os.homedir());
     const cacheDir = path.dirname(cachePath);
-    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    try {
-      fs.chmodSync(cacheDir, 0o700);
-    } catch {
-      // Best-effort: some filesystems do not support POSIX modes.
+    if (!ensureCacheDir(cacheDir)) {
+      return;
     }
     const payload: TranscriptCacheFile = {
       version: TRANSCRIPT_CACHE_VERSION,
@@ -856,9 +915,16 @@ function writeTranscriptCache(
       transcript: position,
       data: serializeState(state),
     };
+    const serialized = JSON.stringify(payload);
+    // The size bound covers the entry being written too: one that cannot fit
+    // is not kept, and the next refresh parses without it.
+    if (Buffer.byteLength(serialized) > cacheLimits.maxTotalBytes) {
+      debug('Transcript cache entry exceeds the cache size bound; not saving');
+      return;
+    }
     const tempPath = `${cachePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
     try {
-      fs.writeFileSync(tempPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      fs.writeFileSync(tempPath, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       fs.renameSync(tempPath, cachePath);
     } catch (err) {
       removeQuietly(tempPath);
@@ -1201,15 +1267,15 @@ function refreshTranscript(fd: number, transcriptPath: string): TranscriptData {
   // Nothing new was committed (an unfinished line is still growing, or the file
   // was only touched): the saved entry is still correct, so leave it alone.
   if (parsedCleanly && (!resumed || folded.offset > startOffset)) {
-    const tailHash = hashBytesBefore(fd, folded.offset);
-    if (tailHash !== null) {
+    const verifyHash = hashPrefix(fd, folded.offset);
+    if (verifyHash !== null) {
       writeTranscriptCache(transcriptPath, {
         dev: identity.dev,
         ino: identity.ino,
         size: folded.endPos,
         mtimeNs: identity.mtimeNs,
         offset: folded.offset,
-        tailHash,
+        verifyHash,
       }, state);
     }
   }
