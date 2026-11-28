@@ -5,12 +5,14 @@ import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { _setCreateReadStreamForTests, parseTranscript } from '../dist/transcript.js';
+import { parseTranscript } from '../dist/transcript.js';
 import { TRANSCRIPT_MODEL_MAX_LEN } from '../dist/model-source.js';
 import { countConfigs } from '../dist/config-reader.js';
 import { getContextPercent, getBufferedPercent, getModelName, getProviderLabel, getUsageFromStdin, isBedrockModelId, stripContextSuffix, formatModelName, resolveModelName } from '../dist/stdin.js';
 import { estimateSessionCost, resolveSessionCost, formatUsd } from '../dist/cost.js';
 import * as fs from 'node:fs';
+import fsModule from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 
 function restoreEnvVar(name, value) {
   if (value === undefined) {
@@ -22,7 +24,7 @@ function restoreEnvVar(name, value) {
 
 async function getTranscriptCacheFile(configDir) {
   const cacheDir = path.join(configDir, 'plugins', 'claude-hud', 'transcript-cache');
-  const files = await readdir(cacheDir);
+  const files = (await readdir(cacheDir)).filter(name => name.endsWith('.json'));
   assert.equal(files.length, 1, `expected exactly one transcript cache file in ${cacheDir}`);
   return path.join(cacheDir, files[0]);
 }
@@ -1993,7 +1995,7 @@ test('parseTranscript returns partial results when stream creation fails', async
   }
 });
 
-test('parseTranscript does not cache partial results when stream creation fails after file state lookup', async () => {
+test('parseTranscript does not cache partial results when reading fails after file state lookup', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'claude-hud-transcript-cache-'));
   const configDir = path.join(dir, '.claude-test');
   const transcriptPath = path.join(dir, 'stream-failure.jsonl');
@@ -2002,16 +2004,19 @@ test('parseTranscript does not cache partial results when stream creation fails 
 
   process.env.CLAUDE_CONFIG_DIR = configDir;
   await writeFile(transcriptPath, '{"timestamp":"2024-01-01T00:00:00.000Z"}\n', 'utf8');
-  _setCreateReadStreamForTests(() => {
+  const realReadSync = fsModule.readSync;
+  fsModule.readSync = () => {
     throw new Error('boom');
-  });
+  };
+  syncBuiltinESMExports();
 
   try {
     const result = await parseTranscript(transcriptPath);
     assert.equal(result.tools.length, 0);
     assert.equal(fs.existsSync(cacheDir), false);
   } finally {
-    _setCreateReadStreamForTests(null);
+    fsModule.readSync = realReadSync;
+    syncBuiltinESMExports();
     restoreEnvVar('CLAUDE_CONFIG_DIR', originalConfigDir);
     await rm(dir, { recursive: true, force: true });
   }
@@ -2214,25 +2219,13 @@ test('parseTranscript invalidates transcript cache entries from older cache vers
   fs.utimesSync(transcriptPath, 1710000200, 1710000200);
 
   try {
-    const stat = fs.statSync(transcriptPath);
-    const cachePath = path.join(
-      configDir,
-      'plugins',
-      'claude-hud',
-      'transcript-cache',
-      `${createHash('sha256').update(path.resolve(transcriptPath)).digest('hex')}.json`
-    );
-    await mkdir(path.dirname(cachePath), { recursive: true });
-    await writeFile(cachePath, JSON.stringify({
-      transcriptPath: path.resolve(transcriptPath),
-      transcriptState: { mtimeMs: stat.mtimeMs, size: stat.size },
-      data: {
-        tools: [],
-        agents: [],
-        todos: [],
-        sessionName: 'stale-cache',
-      },
-    }), 'utf8');
+    await parseTranscript(transcriptPath);
+
+    const cachePath = await getTranscriptCacheFile(configDir);
+    const cache = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    cache.version -= 1;
+    cache.data.slug = 'stale-cache';
+    await writeFile(cachePath, JSON.stringify(cache), 'utf8');
 
     const result = await parseTranscript(transcriptPath);
     assert.equal(result.sessionName, undefined);
