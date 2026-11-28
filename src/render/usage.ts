@@ -43,7 +43,7 @@ function formatWindow(f: Frame, layout: Layout, w: UsageWindow, align: LabelAlig
     const barReset = layout === 'compact' && timeFormat === 'relative' && reset
       ? `${reset} / ${w.durationLabel ?? w.label}`
       : resetText;
-    const body = `${quotaBar(w.percent ?? 0, f.barWidth, colors, w.pace)} ${percent}${barReset ? ` (${barReset})` : ''}`;
+    const body = `${quotaBar(w.percent, f.barWidth, colors, w.pace, display?.usageValue)} ${percent}${barReset ? ` (${barReset})` : ''}`;
     return w.forceLabel ? `${styledLabel} ${body}` : body;
   }
   return `${styledLabel} ${percent}${resetText ? ` (${resetText})` : ''}`;

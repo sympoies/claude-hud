@@ -128,6 +128,24 @@ test('usage pace colours the percent, marks it, and overrides the thresholds', (
   assert.equal(lines(ctx({ usageData: data, config: { display: { usageThreshold: 80 } } }))[1], 'Context █████░░░░░ 45%');
 });
 
+test('remaining usage drains the bar by capacity left in both layouts', () => {
+  const data = usage({ fiveHour: 25, sevenDay: 85 });
+  const config = { display: { usageValue: 'remaining' } };
+  assert.equal(
+    lines(ctx({ usageData: data, config }))[1],
+    'Context █████░░░░░ 45% │ Usage ████████░░ 75% (resets in 1h 30m) | Weekly ██░░░░░░░░ 15% (resets in 2d 2h)',
+  );
+  assert.match(lines(ctx({ usageData: data, config: compact(config) }))[0], /████████░░ 75% \(1h 30m \/ 5h\) \| Weekly ██░░░░░░░░ 15%/);
+  assert.match(lines(ctx({ usageData: data }))[1], /Usage ███░░░░░░░ 25% .* Weekly █████████░ 85%/, 'percent mode still fills by used');
+});
+
+test('an unknown quota keeps an empty bar in either value mode', () => {
+  const data = usage({ fiveHour: null, sevenDay: null, scopedWindows: [{ label: 'Fable', percent: null, resetAt: null }] });
+  for (const usageValue of ['percent', 'remaining']) {
+    assert.equal(lines(ctx({ usageData: data, config: { display: { usageValue } } }))[1], 'Context █████░░░░░ 45% │ Usage Fable ░░░░░░░░░░ --');
+  }
+});
+
 const memory = { totalBytes: 16 * 2 ** 30, usedBytes: 8 * 2 ** 30, freeBytes: 8 * 2 ** 30, usedPercent: 50 };
 const withMemory = { display: { showMemoryUsage: true }, elementOrder: ['project', 'context', 'usage', 'memory'] };
 

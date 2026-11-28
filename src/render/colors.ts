@@ -164,17 +164,24 @@ export function formatQuotaPercent(
   return `${color}${displayPercent}%${RESET}${marker}`;
 }
 
+/**
+ * A usage bar. `percent` is the used share; null is an unknown quota and stays empty. In
+ * `remaining` mode the bar drains as capacity is used, so it is filled by what is left.
+ */
 export function quotaBar(
-  percent: number,
+  percent: number | null,
   width: number = 10,
   colors?: Partial<HudColorOverrides>,
   pace: UsagePace | null = null,
+  mode: UsageValueMode = 'percent',
 ): string {
   const safeWidth = Number.isFinite(width) ? Math.max(0, Math.round(width)) : 0;
-  const safePercent = Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : 0;
-  const filled = Math.round((safePercent / 100) * safeWidth);
+  const known = percent !== null && Number.isFinite(percent);
+  const used = known ? Math.min(100, Math.max(0, percent)) : 0;
+  const fill = !known ? 0 : mode === 'remaining' ? 100 - used : used;
+  const filled = Math.round((fill / 100) * safeWidth);
   const empty = safeWidth - filled;
-  const color = getQuotaColor(safePercent, colors, pace);
+  const color = getQuotaColor(used, colors, pace);
   const filledChar = colors?.barFilled ?? '█';
   const emptyChar = colors?.barEmpty ?? '░';
   return `${color}${filledChar.repeat(filled)}${DIM}${emptyChar.repeat(empty)}${RESET}`;

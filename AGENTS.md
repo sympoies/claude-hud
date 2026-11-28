@@ -19,6 +19,17 @@ architecture guide.
 - Keep versions aligned across `package.json`, `package-lock.json` and both
   plugin manifests when a release changes the public version.
 
+## Fork-only rendering
+
+Upstream's `display.usageValue = "remaining"` only changes the number. The fork
+carries these deliberate differences, all inside that existing option so no new
+config key exists; percent mode is unchanged. Upstream has no equivalent and
+treats the bar as a used-share gauge, so they cannot be reached by
+configuration or offered upstream without changing its meaning.
+
+- Battery bar: the usage bar is filled by capacity left and drains as quota is
+  used, so number and bar point the same way. An unknown quota stays empty.
+
 ## Host statusline wiring
 
 Full host installation (bun, checkout, `statusLine`, and the standard display
