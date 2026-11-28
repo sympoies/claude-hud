@@ -29,6 +29,11 @@ configuration or offered upstream without changing its meaning.
 
 - Battery bar: the usage bar is filled by capacity left and drains as quota is
   used, so number and bar point the same way. An unknown quota stays empty.
+- Capacity palette: the number and bar take a fixed colour keyed on capacity
+  left (cyan-green at 80% or more, then green, sand, orange, red, and gray when
+  empty), matching the maintainer's companion capacity meter. It replaces the
+  used-share colours and `colors.usage*` in this mode only. The pace marker
+  keeps its own colour.
 
 ## Host statusline wiring
 

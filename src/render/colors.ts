@@ -145,6 +145,30 @@ export function getQuotaColor(
 }
 
 /**
+ * Remaining-capacity palette, keyed on what is left: it cools toward cyan-green as capacity
+ * rises and warms toward red as it drains. Used by `usageValue: remaining` in place of
+ * the used-share colours and `colors.usage*`.
+ */
+const USAGE_METER = {
+  empty: '#637777', // nothing left
+  plenty: '#7fdbca', // 80% or more left
+  good: '#addb67', // 60% or more
+  fair: '#ecc48d', // 40% or more
+  low: '#f78c6c', // 20% or more
+  critical: '#f07178', // under 20%
+} as const;
+
+function usageMeterColor(usedPercent: number): string {
+  const remaining = 100 - usedPercent;
+  if (remaining <= 0) return hexToAnsi(USAGE_METER.empty);
+  if (remaining >= 80) return hexToAnsi(USAGE_METER.plenty);
+  if (remaining >= 60) return hexToAnsi(USAGE_METER.good);
+  if (remaining >= 40) return hexToAnsi(USAGE_METER.fair);
+  if (remaining >= 20) return hexToAnsi(USAGE_METER.low);
+  return hexToAnsi(USAGE_METER.critical);
+}
+
+/**
  * A usage window's percentage (or remaining percentage) in its quota colour,
  * followed by a ▲ in the pace colour when pace is amber/red.
  */
@@ -157,7 +181,7 @@ export function formatQuotaPercent(
   if (percent === null) {
     return label('--', colors);
   }
-  const color = getQuotaColor(percent, colors, pace);
+  const color = mode === 'remaining' ? usageMeterColor(percent) : getQuotaColor(percent, colors, pace);
   const displayPercent = mode === 'remaining' ? Math.max(0, 100 - percent) : percent;
   // The marker takes the pace's own colour, which the percent band may outrank.
   const marker = isPaceAlert(pace) ? ` ${colorize('▲', getQuotaColor(0, colors, pace))}` : '';
@@ -181,7 +205,7 @@ export function quotaBar(
   const fill = !known ? 0 : mode === 'remaining' ? 100 - used : used;
   const filled = Math.round((fill / 100) * safeWidth);
   const empty = safeWidth - filled;
-  const color = getQuotaColor(used, colors, pace);
+  const color = mode === 'remaining' ? usageMeterColor(used) : getQuotaColor(used, colors, pace);
   const filledChar = colors?.barFilled ?? '█';
   const emptyChar = colors?.barEmpty ?? '░';
   return `${color}${filledChar.repeat(filled)}${DIM}${emptyChar.repeat(empty)}${RESET}`;

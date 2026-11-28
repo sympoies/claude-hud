@@ -139,6 +139,36 @@ test('remaining usage drains the bar by capacity left in both layouts', () => {
   assert.match(lines(ctx({ usageData: data }))[1], /Usage ███░░░░░░░ 25% .* Weekly █████████░ 85%/, 'percent mode still fills by used');
 });
 
+// The remaining-capacity palette, keyed on what is left rather than on what is used.
+const METER = {
+  plenty: '\x1b[38;2;127;219;202m',
+  good: '\x1b[38;2;173;219;103m',
+  fair: '\x1b[38;2;236;196;141m',
+  low: '\x1b[38;2;247;140;108m',
+  critical: '\x1b[38;2;240;113;120m',
+};
+
+test('remaining usage colours the number and bar by the capacity left', () => {
+  const config = { display: { usageValue: 'remaining' } };
+  const bands = [[10, 'plenty', 9], [30, 'good', 7], [50, 'fair', 5], [70, 'low', 3], [90, 'critical', 1]];
+  for (const layout of [{}, compact(), { display: { usageCompact: true } }]) {
+    for (const [used, band, cells] of bands) {
+      const line = raw(ctx({ usageData: usage({ fiveHour: used }), config: { ...layout, ...config, display: { ...layout.display, ...config.display } } })).join('\n');
+      const left = `${METER[band]}${100 - used}%\x1b[0m`;
+      assert.ok(line.includes(left), `${band}: ${JSON.stringify(line)}`);
+      if (!layout.display?.usageCompact) assert.ok(line.includes(`${METER[band]}${'█'.repeat(cells)}\x1b[2m${'░'.repeat(10 - cells)}\x1b[0m`), `${band} bar`);
+    }
+  }
+  const percent = raw(ctx({ usageData: usage({ fiveHour: 10 }) })).join('\n');
+  assert.ok(percent.includes('\x1b[94m10%'), 'percent mode keeps the used-share colours');
+});
+
+test('remaining usage keeps the pace marker in the pace colour', () => {
+  const data = usage({ fiveHour: 70, fiveHourResetAt: from(2.5 * HOUR) });
+  const line = raw(ctx({ usageData: data, config: { display: { usageValue: 'remaining', usagePace: true } } })).join('\n');
+  assert.ok(line.includes(`${METER.low}30%\x1b[0m ${RED}▲`), JSON.stringify(line));
+});
+
 test('an unknown quota keeps an empty bar in either value mode', () => {
   const data = usage({ fiveHour: null, sevenDay: null, scopedWindows: [{ label: 'Fable', percent: null, resetAt: null }] });
   for (const usageValue of ['percent', 'remaining']) {
