@@ -506,7 +506,8 @@ function readCursor(file: string): Cursor | null {
   if (typeof cursor !== 'object' || cursor === null) return null;
   if (cursor.version !== getHudVersion() || typeof cursor.ino !== 'number') return null;
   if (typeof cursor.offset !== 'number' || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0) return null;
-  if (typeof cursor.fingerprint !== 'string') return null;
+  // '' is what fingerprint() returns when it cannot read, so it never vouches for a resume.
+  if (typeof cursor.fingerprint !== 'string' || cursor.fingerprint === '') return null;
   return cursor as Cursor;
 }
 
