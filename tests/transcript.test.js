@@ -667,3 +667,29 @@ test('saved state that no longer parses is dropped and the transcript reread', a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// An early record rewritten in place, with the bytes just before the saved offset left as they were and the
+// file then grown, must show what a fresh parse shows. The newline before the offset alone cannot tell.
+for (const [name, bulkBytes] of [['small', 10_000], ['large', 3 * 1024 * 1024]]) {
+  test(`an early in-place rewrite that leaves the tail intact is reread (${name} file)`, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'hud-transcript-'));
+    try {
+      const file = path.join(dir, 'transcript.jsonl');
+      const line = (entry) => `${JSON.stringify(entry)}\n`;
+      const first = line(assistant({ timestamp: '2026-10-01T00:00:01.000Z' }, { id: 'm1', usage: usage(100, 1) }));
+      const bulk = line({ type: 'user', timestamp: '2026-10-01T00:00:02.000Z', message: { content: 'y'.repeat(bulkBytes) } });
+      const more = line(assistant({ timestamp: '2026-10-01T00:00:03.000Z' }, { id: 'm2', usage: usage(1, 1) }));
+
+      await writeFile(file, first + bulk);
+      assert.equal((await parseTranscript(file, dir)).sessionTokens.inputTokens, 100);
+
+      await writeFile(file, first.replace('"input_tokens":100', '"input_tokens":900') + bulk + more);
+      const resumed = await parseTranscript(file, dir);
+      const fresh = await parseTranscript(file, path.join(dir, 'fresh'));
+      assert.equal(fresh.sessionTokens.inputTokens, 901);
+      assert.deepEqual(resumed.sessionTokens, fresh.sessionTokens);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

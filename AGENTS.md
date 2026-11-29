@@ -42,6 +42,17 @@ configuration or offered upstream without changing its meaning.
   [docs/cross-harness-status.md](docs/cross-harness-status.md) for the
   matching native Codex preset.
 
+## Fork-only transcript check
+
+Upstream's transcript cursor resumes when the saved offset is still just past
+a newline. The fork also stores a fingerprint of the bytes before the offset
+(all of them up to 1 MiB, then 16 evenly spaced 4 KiB windows) and rereads the
+transcript when it differs, so an early record rewritten in place cannot leave
+stale totals behind. A rewrite of a larger file that leaves every sampled
+window intact is the accepted blind spot. It is a bounded hardening of upstream
+logic with no configuration to express it; offer it upstream before carrying it
+longer than one sync.
+
 ## Host statusline wiring
 
 Full host installation (bun, checkout, `statusLine`, and the standard display
