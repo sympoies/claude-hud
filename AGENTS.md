@@ -51,12 +51,25 @@ refresh against about 0.1 s for the previous single process, paid by every
 Claude session on a host. With `CLAUDE_HUD_IN_PROCESS=1`, Bun renders in its
 own process through the same logic (`respond` in `src/main.ts`) and the same
 collector probes, at about 1.05x to 1.2x of the old cost. It applies only
-under Bun; Node and the `/hud` subcommands keep the cage. The trade-off is
-that logic then runs with the host user's own permissions instead of inside
-the cage, so use it only on hosts the maintainer controls; credentials are
-still reduced to what the cage shows (`scrubEnv`). Upstream has no equivalent
-and the cage is its security boundary, so this stays fork-only and off by
-default.
+under Bun; Node and the `/hud` subcommands keep the cage.
+
+The boundary, stated exactly. In this mode logic keeps the host user's full
+filesystem, network and child-process access, and has neither the 10 s wall nor
+the 64 KiB output cap of the cage. The only thing cut is `process.env`: before
+logic runs, `scrubEnv` removes every variable except the cage's list (home,
+config directory, columns, locale, time zone, the cloud-provider switches), the
+real `PATH` that the git and jj probes need, and the normalised Anthropic key
+and base URL. The 46-case escape matrix and the audit corpus in `verify/` do
+not exercise this path. At the time of writing logic uses no child process,
+network or environment beyond what the cage allows, so nothing is exposed
+today; the exposure is latent (a future logic bug or a compromised dependency
+would run unwalled). It was accepted for hosts the maintainer controls, which
+already ran the uncaged fork before the sync, and only when Bun and
+`CLAUDE_HUD_IN_PROCESS=1` are both set. Upstream has no equivalent and the cage
+is its security boundary, so this stays fork-only and off by default. Re-check
+it at every upstream sync: that `respond` in `src/main.ts` still matches the
+cage's entry, that logic still reads no environment beyond the cage list, and
+that the probes still work with the cut environment.
 
 ## Fork-only transcript check
 
@@ -65,7 +78,9 @@ a newline. The fork also stores a fingerprint of the bytes before the offset
 (all of them up to 1 MiB, then 16 evenly spaced 4 KiB windows) and rereads the
 transcript when it differs, so an early record rewritten in place cannot leave
 stale totals behind. A rewrite of a larger file that leaves every sampled
-window intact is the accepted blind spot. It is a bounded hardening of upstream
+window intact is the accepted blind spot. On a 250 MB file the windows cover
+about 64 KiB (0.026%), so a rewrite inside an unsampled region of a large file
+is not detected. It is a bounded hardening of upstream
 logic with no configuration to express it; offer it upstream before carrying it
 longer than one sync.
 
