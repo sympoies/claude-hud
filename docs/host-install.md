@@ -2,13 +2,16 @@
 
 The maintainer's hosts run this fork directly from a source checkout, not
 from the published `claude-hud` plugin package. The plugin only provides the
-`setup` and `configure` commands; the statusline itself renders from the
+`/hud` skill; the statusline itself renders from the
 checkout (see "Host statusline wiring" in [AGENTS.md](../AGENTS.md)). A host
 needs all four steps below. Skipping step 4 still renders a HUD, but it falls
 back to the default display: used instead of remaining usage, and the
 cost, duration, speed and effort lines missing. That failure is easy to miss.
 
-## 1. Install bun
+## 1. Install Node and bun
+
+The HUD logic runs on Node 22.18 or newer even when bun launches it, so
+`node` must be on the host's `PATH`.
 
 - macOS: `brew install bun` (homebrew-core).
 - Linux: the distribution's bun or the Homebrew-on-Linux formula, so that
@@ -19,11 +22,11 @@ cost, duration, speed and effort lines missing. That failure is easy to miss.
 
 ```sh
 git clone https://github.com/sympoies/claude-hud.git "$HOME/Project/sympoies/claude-hud"
-cd "$HOME/Project/sympoies/claude-hud"
-bun install --frozen-lockfile
 ```
 
 Keep the checkout on `main`; updating the HUD is just a fast-forward of it.
+Nothing needs to be installed or built to run it. `npm ci` is only for
+development (`npm run typecheck`).
 
 ## 3. Point `statusLine` at the checkout
 
@@ -43,7 +46,7 @@ Replace `<BUN>` with the absolute bun path from step 1, for example
 `/opt/homebrew/bin/bun`. The `stty` wrapper passes the real terminal width,
 which Claude Code does not export to statusline commands.
 
-Do not run `/claude-hud:setup` afterwards; it rewrites this command to the
+Do not run `hud install` afterwards; it rewrites this command to the
 plugin cache and detaches the checkout.
 
 ## 4. Install the display configuration

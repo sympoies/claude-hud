@@ -13,10 +13,34 @@ architecture guide.
   local Claude configuration, provider payloads, or generated user state.
 - Prefer upstream-compatible source changes. Separate fork-only behavior and
   document why it cannot be configured or contributed upstream.
-- Edit `src/`, tests, documentation, or metadata as owned by the change; do not
-  include generated `dist/` changes in ordinary pull requests.
-- Keep versions aligned across `package.json` and both plugin manifests when a
-  release changes the public version.
+- Edit `src/`, tests, documentation, or metadata as owned by the change. There
+  is no build: `dist/index.js` is a committed launcher stub that must stay as
+  upstream ships it.
+- Keep versions aligned across `package.json`, `package-lock.json` and both
+  plugin manifests when a release changes the public version.
+
+## Fork-only rendering
+
+Upstream's `display.usageValue = "remaining"` only changes the number. The fork
+carries these deliberate differences, all inside that existing option so no new
+config key exists; percent mode is unchanged. Upstream has no equivalent and
+treats the bar as a used-share gauge, so they cannot be reached by
+configuration or offered upstream without changing its meaning.
+
+- Battery bar: the usage bar is filled by capacity left and drains as quota is
+  used, so number and bar point the same way. An unknown quota stays empty.
+- Capacity palette: the number and bar take a fixed colour keyed on capacity
+  left (cyan-green at 80% or more, then green, sand, orange, red, and gray when
+  empty), matching the maintainer's companion capacity meter. It replaces the
+  used-share colours and `colors.usage*` in this mode only. The pace marker
+  keeps its own colour.
+- Exhaustion: the single-line limit notice is not used. An exhausted window
+  stays visible as `0% left` with its warning and reset time, and the other
+  window keeps its own number, so no remaining capacity is hidden. Percentages
+  in this mode carry a ` left` suffix; the `Context N%` text is untouched, as
+  consumers read it as used. See
+  [docs/cross-harness-status.md](docs/cross-harness-status.md) for the
+  matching native Codex preset.
 
 ## Host statusline wiring
 
@@ -31,16 +55,17 @@ directly at a local checkout:
 ```
 
 That path is the only thing that delivers the fork's rendering changes. The
-installed `claude-hud` plugin supplies the `setup` and `configure` commands
-only; it does not feed the statusline, and its `commands/` are currently
-identical to upstream's, so the marketplace a host installs from does not
-affect what the HUD renders.
+installed `claude-hud` plugin supplies the `/hud` skill only; it does not feed
+the statusline, and the skill's files are identical to upstream's, so the
+marketplace a host installs from does not affect what the HUD renders. The HUD
+logic runs on Node 22.18+ even when Bun launches it.
 
-- Do not run `/claude-hud:setup` on a host wired this way. It rewrites
-  `statusLine.command` to resolve
-  `~/.claude/plugins/cache/*/claude-hud/*/` and take the highest version, which
-  silently detaches the statusline from the checkout — the HUD keeps working,
-  so the loss of the fork's rendering is easy to miss.
+- Do not run `hud install` (the `/hud` skill's install step) on a host wired
+  this way. It copies a launcher to `<config dir>/plugins/claude-hud/` and
+  rewrites `statusLine.command` to run the highest version found under
+  `~/.claude/plugins/cache/*/claude-hud/*/`, which silently detaches the
+  statusline from the checkout — the HUD keeps working, so the loss of the
+  fork's rendering is easy to miss.
 - Recover by restoring the checkout path above; no reinstall is needed.
 - Installing this fork as a second marketplace does not protect against that.
   Both copies would land under the same `plugins/cache/*/claude-hud/*/` glob and
@@ -48,12 +73,12 @@ affect what the HUD renders.
 
 ## Working agreement
 
-- Read [`CLAUDE.md`](CLAUDE.md) for architecture and build details and
-  [`CONTRIBUTING.md`](CONTRIBUTING.md) for the upstream contribution shape.
+- Read [`CLAUDE.md`](CLAUDE.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md) for
+  architecture and commands, and [`CONTRIBUTING.md`](CONTRIBUTING.md) for the upstream contribution shape.
 - Inspect affected parsers, renderers, fixtures, snapshots, and plugin metadata
   before editing. Prefer focused behavior tests.
-- Run `npm test` before delivery; it builds the TypeScript output and runs the
-  Node test suite.
+- Run `npm run typecheck` and `npm test` before delivery. Upstream has no build
+  step; Node runs the TypeScript in `src/` directly.
 - Deliver fork changes through the governed managed-worktree and PR flow. Do
   not submit a third-party upstream issue or PR without a separate human
   decision under the upstream-contribution policy.

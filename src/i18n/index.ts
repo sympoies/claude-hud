@@ -1,7 +1,7 @@
-import type { Language, MessageKey, Messages } from "./types.js";
-import { en } from "./en.js";
-import { zhHans } from "./zh-Hans.js";
-import { zhHant } from "./zh-Hant.js";
+import type { Language, MessageKey, Messages } from "./types.ts";
+import { en } from "./en.ts";
+import { zhHans } from "./zh-Hans.ts";
+import { zhHant } from "./zh-Hant.ts";
 
 export type { Language, MessageKey, Messages };
 
@@ -32,12 +32,8 @@ export function setLanguage(lang: Language): void {
   currentLanguage = lang;
 }
 
-export function getLanguage(): Language {
-  return currentLanguage;
-}
-
 // https://www.rfc-editor.org/info/bcp47
-export function getCanonicalLanguage(): CanonicalLanguage {
+function getCanonicalLanguage(): CanonicalLanguage {
   return CANONICAL[currentLanguage] ?? "en";
 }
 
