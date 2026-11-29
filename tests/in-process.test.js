@@ -6,13 +6,15 @@ import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { scrubEnv } from '../hud.mjs';
+import { cageEnv, scrubEnv } from '../hud.mjs';
 
 const entry = fileURLToPath(new URL('../hud.mjs', import.meta.url));
+const collectorEntry = fileURLToPath(new URL('../collector.mjs', import.meta.url));
 const bun = spawnSync('bun', ['--version'], { encoding: 'utf8' }).status === 0;
 
-async function render(runtime, env, { config = {}, entries = [] } = {}) {
+async function render(runtime, env, { config = {}, entries = [], git = false } = {}) {
   const home = await mkdtemp(path.join(tmpdir(), 'hud-in-process-'));
   try {
     const configDir = path.join(home, '.claude');
@@ -21,6 +23,7 @@ async function render(runtime, env, { config = {}, entries = [] } = {}) {
     const transcript = path.join(home, 'transcript.jsonl');
     await mkdir(hudDir, { recursive: true });
     await mkdir(project);
+    if (git) spawnSync('git', ['init', '-q', '-b', 'main'], { cwd: project, env: { PATH: process.env.PATH, HOME: home } });
     await writeFile(path.join(hudDir, 'config.json'), JSON.stringify(config));
     await writeFile(transcript, entries.map((entry) => `${JSON.stringify(entry)}\n`).join(''));
     const stdin = JSON.stringify({
@@ -48,22 +51,62 @@ const tools = [
   { type: 'user', timestamp: '2026-10-01T00:00:01.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 't1' }] } },
 ];
 
-test('scrubEnv gives logic what the cage gives it for credentials', () => {
+test('scrubEnv cuts process.env to the cage list, keeping the real PATH and normalised Anthropic variables', () => {
   const env = {
+    PATH: '/usr/bin:/bin',
+    HOME: '/home/u',
+    COLUMNS: '120',
+    CLAUDE_CONFIG_DIR: '/home/u/.claude',
     ANTHROPIC_API_KEY: 'sk-secret',
     ANTHROPIC_BASE_URL: 'https://user:pw@proxy.example/v1?token=x',
     ANTHROPIC_API_BASE_URL: 'not a url',
-    PATH: '/bin',
+    ANTHROPIC_AUTH_TOKEN: 'tok',
+    CLAUDE_CODE_OAUTH_TOKEN: 'oauth',
+    GITHUB_TOKEN: 'ghp',
+    SSH_AUTH_SOCK: '/tmp/agent',
   };
+  const caged = cageEnv(env);
   scrubEnv(env);
-  assert.deepEqual(env, { ANTHROPIC_API_KEY: 'set', ANTHROPIC_BASE_URL: 'https://proxy.example/v1', PATH: '/bin' });
-  const bare = { PATH: '/bin', ANTHROPIC_API_KEY: ' ' };
+  assert.deepEqual(env, { ...caged, PATH: '/usr/bin:/bin' });
+  assert.equal(env.ANTHROPIC_API_KEY, 'set');
+  assert.equal(env.ANTHROPIC_BASE_URL, 'https://proxy.example/v1');
+
+  const bare = { ANTHROPIC_API_KEY: ' ', OTHER: '1' };
   scrubEnv(bare);
-  assert.deepEqual(bare, { PATH: '/bin' });
+  assert.deepEqual(bare, {}, 'no PATH to keep, no key to report');
+});
+
+test('in-process logic cannot see a planted token variable', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'hud-in-process-'));
+  const script = `
+    import { runInProcess } from ${JSON.stringify(entry)};
+    import { claudePaths } from ${JSON.stringify(collectorEntry)};
+    const seen = {};
+    const load = async () => ({ respond: async () => { Object.assign(seen, process.env); return { lines: [] }; } });
+    await runInProcess({ stdin: null, now: 0, probes: async () => ({}), paths: claudePaths(process.env), env: process.env }, load);
+    process.stdout.write(JSON.stringify(seen));
+  `;
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      ANTHROPIC_AUTH_TOKEN: 'planted-secret',
+      CLAUDE_CODE_OAUTH_TOKEN: 'planted-secret',
+      ANTHROPIC_API_KEY: 'sk-planted',
+      CLAUDE_HUD_IN_PROCESS: '1',
+    },
+  });
+  await rm(home, { recursive: true, force: true });
+  assert.equal(run.status, 0, run.stderr);
+  const seen = JSON.parse(run.stdout);
+  assert.deepEqual(Object.keys(seen).sort(), ['ANTHROPIC_API_KEY', 'HOME', 'PATH']);
+  assert.equal(seen.ANTHROPIC_API_KEY, 'set');
+  assert.doesNotMatch(run.stdout, /planted/);
 });
 
 test('under Bun the opt-in renders in one process and shows what the caged render shows', { skip: !bun }, async () => {
-  const options = { config: { display: { showTools: true, usageValue: 'remaining' } }, entries: tools };
+  const options = { config: { display: { showTools: true, usageValue: 'remaining' } }, entries: tools, git: true };
   const caged = await render('node', {}, options);
   const relayed = await render('bun', {}, options);
   const single = await render('bun', { CLAUDE_HUD_IN_PROCESS: '1' }, options);
@@ -73,6 +116,7 @@ test('under Bun the opt-in renders in one process and shows what the caged rende
   assert.match(single.stdout, /\[Opus\]/);
   assert.match(single.stdout, /Read/);
   assert.match(single.stdout, /75% left/);
+  assert.match(stripVTControlCharacters(single.stdout), /git:\(main\)/, 'git probes still find git after the environment is cut');
   assert.equal(single.stdout, caged.stdout);
   assert.equal(relayed.stdout, caged.stdout);
   assert.match(single.runtime, /^bun /, 'rendered by Bun itself');

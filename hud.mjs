@@ -134,13 +134,15 @@ export function cageEnv(env = process.env) {
   return caged;
 }
 
-// What logic may know of credentials, from cageEnv, applied to a live environment for the in-process path.
+// The in-process path's version of cageEnv, applied to the live environment before logic runs: only the variables
+// the cage passes stay (with the normalised Anthropic key and base URL), plus the real PATH that git and jj probes
+// need. Every other variable, tokens and credentials included, is removed from process.env.
 export function scrubEnv(env = process.env) {
-  const caged = cageEnv(env);
-  for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_BASE_URL']) {
-    if (typeof caged[name] === 'string') env[name] = caged[name];
-    else delete env[name];
-  }
+  const kept = cageEnv(env);
+  if (typeof env.PATH === 'string') kept.PATH = env.PATH;
+  else delete kept.PATH;
+  for (const name of Object.keys(env)) delete env[name];
+  Object.assign(env, kept);
 }
 
 /**
@@ -256,11 +258,12 @@ export async function runCage({ stdin = null, now = Date.now(), probes = async (
 
 // The fork's opt-in. Under Bun, CLAUDE_HUD_IN_PROCESS=1 renders in this process instead of relaying to Node and
 // caging logic in a second process, which costs about three times the CPU per refresh on a loaded host. Logic then
-// runs with this process's own permissions, so use it only on a host you trust. Node keeps the cage whatever the
-// variable says, and subcommands always run caged.
+// has this process's full filesystem, network and child-process access, no 10 s wall and no output cap; only its
+// process.env is cut to the cage's list (scrubEnv). verify/ does not exercise this path, so use it only on hosts
+// you control. Node keeps the cage whatever the variable says, and subcommands always run caged.
 export const inProcessRequested = (env = process.env) => Boolean(process.versions.bun) && env.CLAUDE_HUD_IN_PROCESS === '1';
 
-async function runInProcess({ stdin, now, probes, paths, env }) {
+export async function runInProcess({ stdin, now, probes, paths, env }, load = () => import(pathToFileURL(LOGIC).href)) {
   let dataDir = null;
   try {
     dataDir = collector.prepareDataDir(paths);
@@ -268,8 +271,9 @@ async function runInProcess({ stdin, now, probes, paths, env }) {
   if (dataDir && isInside(dataDir, fs.realpathSync(ROOT))) dataDir = null;
   const named = collector.logicPaths(paths, stdin);
   if (dataDir) named.data = dataDir;
+  // Loaded before the scrub: src/main.ts reads CLAUDE_HUD_IN_PROCESS at import to know it is not the cage's entry.
+  const { respond } = await load();
   scrubEnv(env);
-  const { respond } = await import(pathToFileURL(LOGIC).href);
   return respond({ stdin, now, paths: named }, probes);
 }
 
