@@ -1,1558 +1,101 @@
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
-import { createHash, randomBytes } from 'node:crypto';
-import { getHudPluginDir } from './claude-config-dir.js';
-import { createDebug } from './debug.js';
-import type { TranscriptData, ToolEntry, AgentEntry, TodoItem, SessionTokenUsage } from './types.js';
-import { sanitizeDisplayText } from './utils/sanitize.js';
-import { sanitizeTranscriptModel } from './model-source.js';
-import {
-  isDetectedPromptCacheTtl,
-  PROMPT_CACHE_TTL_1H_SECONDS,
-  PROMPT_CACHE_TTL_5M_SECONDS,
-} from './constants.js';
+import * as readline from 'node:readline';
+import { createHash } from 'node:crypto';
+import { createDebug } from './debug.ts';
+import type { AgentEntry, SessionTokenUsage, TodoItem, ToolEntry, TranscriptData } from './types.ts';
+import { displayLabel, sanitizeDisplayText } from './utils/sanitize.ts';
+import { truncateString } from './utils/truncate.ts';
+import { sanitizeTranscriptModel } from './model-source.ts';
 
 const debug = createDebug('transcript');
 
-interface TranscriptLine {
-  timestamp?: string;
-  type?: string;
-  subtype?: string;
-  operation?: string;
-  content?: string;
-  slug?: string;
-  customTitle?: string;
-  // True on subagent (Task tool) records. These are interleaved into the main
-  // session's transcript but belong to a separate conversation with its own
-  // prompt cache.
-  isSidechain?: boolean;
-  // Shared by every record that came out of one API request. A single request
-  // usually writes several assistant records, so this is what groups them back
-  // together when locating the request's start.
-  requestId?: string;
-  // Top-level field stamped onto every assistant record after `/advisor` is
-  // set. Holds the canonical advisor model ID (e.g. "claude-opus-4-7").
-  advisorModel?: string;
-  message?: {
-    id?: unknown;
-    // Usually an array of content blocks, but slash-command records (e.g.
-    // `/effort`) store their output as a raw string.
-    content?: ContentBlock[] | string;
-    model?: unknown;
-    usage?: {
-      input_tokens?: number;
-      output_tokens?: number;
-      cache_creation_input_tokens?: number;
-      cache_read_input_tokens?: number;
-      // Per-tier breakdown of the cache write, reporting which TTL the request
-      // actually used. A request that only reads the cache writes nothing and
-      // leaves both counters at zero.
-      cache_creation?: {
-        ephemeral_1h_input_tokens?: number;
-        ephemeral_5m_input_tokens?: number;
-      };
-    };
-  };
-  // Result payload the harness stamps onto the record carrying a tool_result
-  // block. For Agent calls it reports `resolvedModel`, the model the subagent
-  // actually runs on — the only source when the caller inherits the session
-  // model instead of passing `model` explicitly.
-  toolUseResult?: {
-    resolvedModel?: unknown;
-    isAsync?: unknown;
-    status?: unknown;
-  };
-  compactMetadata?: {
-    trigger?: string;
-    preTokens?: number;
-    postTokens?: number;
-    durationMs?: number;
-  };
-  // Harness state markers; `ultra_effort_enter` / `ultra_effort_exit` track
-  // entering / leaving ultracode effort.
-  attachment?: {
-    type?: string;
-  };
+const TOOLS_KEPT = 20;
+const AGENTS_KEPT = 10;
+// Tools are tracked beyond those shown so an MCP call's late error still counts, but
+// bounded so the saved parser state stays small however long the session runs.
+const TOOLS_TRACKED = 256;
+const NAME_MAX_LEN = 64;
+const ADVISOR_MODEL_MAX_LEN = 64;
+const MESSAGE_ID_MAX_LEN = 128;
+const MESSAGE_IDS_MAX = 4096;
+const MCP_ERRORS_MAX = 64;
+const MCP_TOOL = /^mcp__(.+?)__(.+)$/;
+// Claude Code's /effort output; anchored so prose quoting it can't flip ultracode.
+const EFFORT_COMMAND = /^<local-command-stdout>Set effort level to (\w+)/;
+
+interface Usage {
+  input_tokens?: unknown;
+  output_tokens?: unknown;
+  cache_creation_input_tokens?: unknown;
+  cache_read_input_tokens?: unknown;
 }
 
-interface ContentBlock {
-  type: string;
+interface Block {
+  type?: string;
   id?: string;
   name?: string;
-  text?: string;
   input?: Record<string, unknown>;
   tool_use_id?: string;
   is_error?: boolean;
 }
 
-// Everything the parser has derived from the transcript so far. A refresh
-// resumes from this instead of re-reading the file, so it holds exactly what a
-// later line can still change; the output is a pure function of it.
-interface ParserState {
-  toolMap: Map<string, ToolEntry>;
-  skillSet: Set<string>;
-  mcpServerSet: Set<string>;
-  mcpErrorSet: Set<string>;
-  agentMap: Map<string, AgentEntry>;
-  latestTodos: TodoItem[];
-  taskIdToIndex: Map<string, number>;
-  queueCompletionMap: Map<string, Date>;
-  latestSlug?: string;
-  customTitle?: string;
-  latestAdvisorModel?: string;
-  latestUltracodeActive?: boolean;
-  lastCompactBoundaryAt?: Date;
-  lastCompactPostTokens?: number;
-  compactionCount: number;
-  sessionTokens: SessionTokenUsage;
-  usageByMessageId: Map<string, SessionTokenUsage>;
-  lastUsageKey?: string;
-  // Prompt-cache clock state. `prevMainChainAt` trails the main conversation so
-  // a response can be anchored to the record it answers; the request fields hold
-  // the anchor for the request currently being read.
-  prevMainChainAt?: Date;
-  promptCacheAnchorAt?: Date;
-  promptCacheTtlSeconds?: number;
-  promptCacheRequestId?: string;
-  promptCacheRequestAnchorAt?: Date;
-  promptCachePendingRequestAt?: Date;
-  sessionStart?: Date;
-  lastAssistantResponseAt?: Date;
-  lastAssistantModel?: string;
+interface Entry {
+  type?: string;
+  subtype?: string;
+  operation?: string;
+  content?: unknown;
+  timestamp?: string;
+  isSidechain?: boolean;
+  advisorModel?: unknown;
+  message?: { id?: unknown; model?: unknown; content?: Block[] | string; usage?: Usage };
+  toolUseResult?: { resolvedModel?: unknown; isAsync?: unknown; status?: unknown };
+  compactMetadata?: { postTokens?: unknown };
+  attachment?: { type?: string; prompt?: unknown };
 }
 
-// Epoch milliseconds; null stands for an Invalid Date, which a tool or agent
-// start time can be when the record carried an unparseable timestamp.
-type SerializedDate = number | null;
+const emptyTranscript = (): TranscriptData => ({ tools: [], skills: [], mcpServers: [], mcpErrors: [], agents: [], todos: [] });
 
-interface SerializedToolEntry extends Omit<ToolEntry, 'startTime' | 'endTime'> {
-  startTime: SerializedDate;
-  endTime?: SerializedDate;
+const ZERO_USAGE: SessionTokenUsage = { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
+const USAGE_FIELDS = Object.keys(ZERO_USAGE) as (keyof SessionTokenUsage)[];
+
+const count = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : 0;
+
+function addUsage(total: SessionTokenUsage, usage: SessionTokenUsage): void {
+  for (const field of USAGE_FIELDS) total[field] += usage[field];
 }
 
-interface SerializedAgentEntry extends Omit<AgentEntry, 'startTime' | 'endTime'> {
-  startTime: SerializedDate;
-  endTime?: SerializedDate;
-}
+const name = (value: unknown): string | undefined => displayLabel(value, NAME_MAX_LEN, '…') || undefined;
 
-interface SerializedParserState {
-  tools: SerializedToolEntry[];
-  skills: string[];
-  mcpServers: string[];
-  mcpErrors: string[];
-  agents: SerializedAgentEntry[];
-  todos: TodoItem[];
-  taskIds: Array<[string, number]>;
-  queueCompletions: Array<[string, number]>;
-  slug?: string;
-  customTitle?: string;
-  advisorModel?: string;
-  ultracodeActive?: boolean;
-  lastCompactBoundaryAt?: number;
-  lastCompactPostTokens?: number;
-  compactionCount: number;
-  sessionTokens?: SessionTokenUsage;
-  // [messageId, input, output, cacheCreation, cacheRead]
-  usage: Array<[string, number, number, number, number]>;
-  lastUsageKey?: string;
-  prevMainChainAt?: number;
-  promptCacheAnchorAt?: number;
-  promptCacheTtlSeconds?: number;
-  promptCacheRequestId?: string;
-  promptCacheRequestAnchorAt?: number;
-  promptCachePendingRequestAt?: number;
-  sessionStart?: number;
-  lastAssistantResponseAt?: number;
-  lastAssistantModel?: string;
-}
+const mcpServer = (toolName: string): string | undefined => name(MCP_TOOL.exec(toolName)?.[1]);
 
-// Identity of the transcript file a cache entry was built from. Strings carry
-// the 64-bit values that do not fit a JSON number.
-interface TranscriptIdentity {
-  dev: string;
-  ino: string;
-  size: number;
-  mtimeNs: string;
-}
+// Tool inputs are written by the model, so their text is untrusted terminal input.
+const text = (value: unknown): string | undefined =>
+  typeof value === 'string' ? sanitizeDisplayText(value) || undefined : undefined;
 
-interface CachedTranscriptPosition extends TranscriptIdentity {
-  // End of the last complete line folded into `data`. Anything after it, up to
-  // `size`, is an unfinished line and is read again on the next refresh.
-  offset: number;
-  // Hash of the bytes before `offset` (see hashPrefix); a different value means
-  // the file was rewritten rather than appended to.
-  verifyHash: string;
-}
-
-interface TranscriptCacheFile {
-  version: number;
-  // Keep this key first: the sweep recovers it from the head of the file without
-  // parsing the state that follows.
-  transcriptPath: string;
-  transcript: CachedTranscriptPosition;
-  data: SerializedParserState;
-}
-
-const TRANSCRIPT_CACHE_VERSION = 20;
-const MCP_TOOL_NAME_PATTERN = /^mcp__(.+?)__(.+)$/;
-const ACTIVITY_NAME_MAX_LEN = 64;
-const MESSAGE_ID_MAX_LEN = 128;
-const REQUEST_ID_MAX_LEN = 128;
-const MESSAGE_USAGE_MAX = 4096;
-const MCP_ERROR_SERVERS_MAX = 64;
-
-// Hard cap on the advisor model ID captured from the transcript. Real Claude
-// model IDs (e.g. "claude-haiku-4-5-20251001") fit comfortably under this; the
-// cap exists to prevent a malformed transcript from persisting an oversized
-// string through the JSON cache and onto every statusline refresh.
-const ADVISOR_MODEL_MAX_LEN = 64;
-
-// Openers of user text that never leaves the machine. Client-side slash
-// commands write their invocation, their output, and their caveat as user
-// records, and an interrupt writes a marker; none of them sends a request.
-const LOCAL_ONLY_USER_TEXT_PREFIXES = [
-  '<command-name>',
-  '<command-message>',
-  '<local-command-',
-  '[Request interrupted by user',
-];
-
-
-// Bounds on state that only the newest entries are displayed from. See setBounded.
-const MAX_TOOL_STATE = 1000;
-const MAX_AGENT_STATE = 256;
-const MAX_QUEUE_COMPLETIONS = 256;
-
-const READ_CHUNK_BYTES = 1024 * 1024;
-// A prefix up to this size is verified in full; a longer one by sampled windows.
-const FULL_VERIFY_MAX_BYTES = 1024 * 1024;
-const VERIFY_WINDOW_BYTES = 4096;
-const VERIFY_SAMPLE_WINDOWS = 16;
-const CACHE_HEAD_READ_BYTES = 8192;
-const SWEEP_MARKER = '.swept';
-const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
-const STALE_TEMP_FILE_MS = 60 * 60 * 1000;
-const DEFAULT_CACHE_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
-let cacheLimits = { maxTotalBytes: DEFAULT_CACHE_MAX_TOTAL_BYTES };
-
-function normalizeTokenCount(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return 0;
-  }
-
-  return Math.max(0, Math.trunc(value));
-}
-
-/**
- * Reads the TTL a request actually used from its per-tier cache-write counters,
- * so the cache clock does not depend on the user naming the right tier.
- *
- * Returns undefined when the request wrote nothing — a pure cache read leaves
- * both counters at zero — which keeps the tier detected earlier in the session.
- * Mixed tiers are representable, since one request may carry several cache
- * breakpoints, and take the shortest: that is the first part of the prefix to
- * lapse, so it is when the cached prompt stops being whole.
- */
-function detectPromptCacheTtlSeconds(
-  cacheCreation: { ephemeral_1h_input_tokens?: number; ephemeral_5m_input_tokens?: number } | undefined,
-): number | undefined {
-  if (!cacheCreation) {
-    return undefined;
-  }
-
-  if (normalizeTokenCount(cacheCreation.ephemeral_5m_input_tokens) > 0) {
-    return PROMPT_CACHE_TTL_5M_SECONDS;
-  }
-
-  if (normalizeTokenCount(cacheCreation.ephemeral_1h_input_tokens) > 0) {
-    return PROMPT_CACHE_TTL_1H_SECONDS;
-  }
-
-  return undefined;
-}
-
-/**
- * True for user text that Claude Code produced locally rather than sending. A
- * slash command that runs in the client writes its invocation and its output as
- * user records without any request going out, and an interrupted request leaves
- * a marker record behind for the same reason. None of them refreshes the cache.
- */
-function isLocalOnlyUserText(text: string): boolean {
-  return LOCAL_ONLY_USER_TEXT_PREFIXES.some((prefix) => text.startsWith(prefix));
-}
-
-/**
- * True when a user record is the start of a request rather than a local note.
- *
- * Claude Code sends a request as soon as a prompt is submitted or a tool result
- * comes back, so the record itself marks the request start. Unknown shapes are
- * treated as prompts: a record the harness writes without recognizable content
- * is far more likely to be a message than a client-side aside.
- */
-function isPromptCacheRequestStart(entry: TranscriptLine): boolean {
-  const content = entry.message?.content;
-
-  if (typeof content === 'string') {
-    return !isLocalOnlyUserText(content);
-  }
-
-  if (Array.isArray(content)) {
-    // Tool results always trigger the follow-up request that carries them.
-    return content.some((block) => block?.type === 'tool_result')
-      || !content.some((block) => block?.type === 'text' && isLocalOnlyUserText(block.text ?? ''));
-  }
-
-  return true;
-}
-
-function normalizeMessageId(value: unknown): string | null {
-  return typeof value === 'string' && value.length > 0 && value.length <= MESSAGE_ID_MAX_LEN
-    ? value
-    : null;
-}
-
-function normalizeRequestId(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 && value.length <= REQUEST_ID_MAX_LEN
-    ? value
-    : undefined;
-}
-
-function accumulateMessageUsage(
-  usageByMessageId: Map<string, SessionTokenUsage>,
-  messageId: string,
-  current: SessionTokenUsage,
-  total: SessionTokenUsage,
-): void {
-  const previous = usageByMessageId.get(messageId);
-  if (!previous && usageByMessageId.size >= MESSAGE_USAGE_MAX) {
-    const oldest = usageByMessageId.keys().next().value;
-    if (oldest !== undefined) {
-      usageByMessageId.delete(oldest);
-    }
-  }
-
-  const prior = previous ?? {
-    inputTokens: 0,
-    outputTokens: 0,
-    cacheCreationTokens: 0,
-    cacheReadTokens: 0,
-  };
-
-  total.inputTokens += Math.max(0, current.inputTokens - prior.inputTokens);
-  total.outputTokens += Math.max(0, current.outputTokens - prior.outputTokens);
-  total.cacheCreationTokens += Math.max(0, current.cacheCreationTokens - prior.cacheCreationTokens);
-  total.cacheReadTokens += Math.max(0, current.cacheReadTokens - prior.cacheReadTokens);
-
-  usageByMessageId.set(messageId, {
-    inputTokens: Math.max(prior.inputTokens, current.inputTokens),
-    outputTokens: Math.max(prior.outputTokens, current.outputTokens),
-    cacheCreationTokens: Math.max(prior.cacheCreationTokens, current.cacheCreationTokens),
-    cacheReadTokens: Math.max(prior.cacheReadTokens, current.cacheReadTokens),
-  });
-}
-
-function normalizeSessionTokens(tokens: unknown): SessionTokenUsage | undefined {
-  if (!tokens || typeof tokens !== 'object') {
-    return undefined;
-  }
-
-  const raw = tokens as Record<string, unknown>;
-  return {
-    inputTokens: normalizeTokenCount(raw.inputTokens),
-    outputTokens: normalizeTokenCount(raw.outputTokens),
-    cacheCreationTokens: normalizeTokenCount(raw.cacheCreationTokens),
-    cacheReadTokens: normalizeTokenCount(raw.cacheReadTokens),
-  };
-}
-
-function normalizeNameList(value: unknown): string[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-
-  const seen = new Set<string>();
-  const names: string[] = [];
-  for (const item of value) {
-    const name = normalizeActivityName(item);
-    if (!name || seen.has(name)) {
-      continue;
-    }
-    seen.add(name);
-    names.push(name);
-  }
-
-  return names;
-}
-
-function normalizeActivityName(value: unknown): string | undefined {
-  if (typeof value !== 'string') {
-    return undefined;
-  }
-
-  const sanitized = sanitizeDisplayText(value).trim();
-
-  if (!sanitized) {
-    return undefined;
-  }
-
-  if (sanitized.length <= ACTIVITY_NAME_MAX_LEN) {
-    return sanitized;
-  }
-
-  return `${sanitized.slice(0, ACTIVITY_NAME_MAX_LEN - 1)}…`;
-}
-
-function getTranscriptCachePath(transcriptPath: string, homeDir: string): string {
-  const hash = createHash('sha256').update(path.resolve(transcriptPath)).digest('hex');
-  return path.join(getHudPluginDir(homeDir), 'transcript-cache', `${hash}.json`);
-}
-
-function canonicalizeTranscriptPath(transcriptPath: string): string | null {
-  try {
-    return fs.realpathSync(transcriptPath);
-  } catch (err) {
-    debug('Failed to resolve transcript path %s:', transcriptPath, err instanceof Error ? err.message : err);
-    return null;
-  }
-}
-
-function identifyTranscript(fd: number): TranscriptIdentity | null {
-  try {
-    const stat = fs.fstatSync(fd, { bigint: true });
-    if (!stat.isFile()) {
-      debug('Transcript path is not a file');
-      return null;
-    }
-    return {
-      dev: String(stat.dev),
-      ino: String(stat.ino),
-      size: Number(stat.size),
-      mtimeNs: String(stat.mtimeNs),
-    };
-  } catch (err) {
-    debug('Failed to stat transcript file:', err instanceof Error ? err.message : err);
-    return null;
-  }
-}
-
-function readAt(fd: number, buffer: Buffer, position: number): number {
-  let filled = 0;
-  while (filled < buffer.length) {
-    const read = fs.readSync(fd, buffer, filled, buffer.length - filled, position + filled);
-    if (read === 0) {
-      break;
-    }
-    filled += read;
-  }
-  return filled;
-}
-
-/**
- * Fingerprint of the first `end` bytes, used to tell an append from a rewrite.
- *
- * Reading the whole of a large transcript would give back the cost this cache
- * removes, so past FULL_VERIFY_MAX_BYTES the fingerprint covers evenly spaced
- * windows, the first and the last among them. Claude Code appends to a
- * transcript; a rewrite that leaves every sampled window of a large file intact
- * is not detected, which is the accepted limit of this check.
- */
-function hashPrefix(fd: number, end: number): string | null {
-  const windows: Array<[start: number, length: number]> = [];
-  if (end <= FULL_VERIFY_MAX_BYTES) {
-    windows.push([0, end]);
-  } else {
-    const span = end - VERIFY_WINDOW_BYTES;
-    for (let index = 0; index < VERIFY_SAMPLE_WINDOWS; index += 1) {
-      windows.push([Math.floor((span * index) / (VERIFY_SAMPLE_WINDOWS - 1)), VERIFY_WINDOW_BYTES]);
-    }
-  }
-
-  const hash = createHash('sha256');
-  const buffer = Buffer.alloc(Math.min(Math.max(end, 1), FULL_VERIFY_MAX_BYTES));
-  try {
-    for (const [start, length] of windows) {
-      const window = length === buffer.length ? buffer : buffer.subarray(0, length);
-      if (readAt(fd, window, start) !== length) {
-        return null;
-      }
-      hash.update(window);
-    }
-  } catch (err) {
-    debug('Failed to read the transcript verification windows:', err instanceof Error ? err.message : err);
-    return null;
-  }
-  return hash.digest('hex');
-}
-
-function dateToJson(date: Date): SerializedDate {
-  const time = date.getTime();
-  return Number.isNaN(time) ? null : time;
-}
-
-function dateFromJson(value: SerializedDate): Date {
-  return new Date(value ?? Number.NaN);
-}
-
-function optionalDateToJson(date: Date | undefined): number | undefined {
-  return date?.getTime();
-}
-
-function optionalDateFromJson(value: unknown): Date | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? new Date(value) : undefined;
-}
-
-function createParserState(): ParserState {
-  return {
-    toolMap: new Map(),
-    skillSet: new Set(),
-    mcpServerSet: new Set(),
-    mcpErrorSet: new Set(),
-    agentMap: new Map(),
-    latestTodos: [],
-    taskIdToIndex: new Map(),
-    queueCompletionMap: new Map(),
-    compactionCount: 0,
-    sessionTokens: {
-      inputTokens: 0,
-      outputTokens: 0,
-      cacheCreationTokens: 0,
-      cacheReadTokens: 0,
-    },
-    usageByMessageId: new Map(),
-  };
-}
-
-function serializeState(state: ParserState): SerializedParserState {
-  return {
-    tools: Array.from(state.toolMap.values(), (tool) => ({
-      ...tool,
-      startTime: dateToJson(tool.startTime),
-      endTime: tool.endTime ? dateToJson(tool.endTime) : undefined,
-    })),
-    skills: [...state.skillSet],
-    mcpServers: [...state.mcpServerSet],
-    mcpErrors: [...state.mcpErrorSet],
-    agents: Array.from(state.agentMap.values(), (agent) => ({
-      ...agent,
-      startTime: dateToJson(agent.startTime),
-      endTime: agent.endTime ? dateToJson(agent.endTime) : undefined,
-    })),
-    todos: state.latestTodos.map((todo) => ({ ...todo })),
-    taskIds: [...state.taskIdToIndex],
-    queueCompletions: Array.from(state.queueCompletionMap, ([id, at]) => [id, at.getTime()]),
-    slug: state.latestSlug,
-    customTitle: state.customTitle,
-    advisorModel: state.latestAdvisorModel,
-    ultracodeActive: state.latestUltracodeActive,
-    lastCompactBoundaryAt: optionalDateToJson(state.lastCompactBoundaryAt),
-    lastCompactPostTokens: state.lastCompactPostTokens,
-    compactionCount: state.compactionCount,
-    sessionTokens: state.sessionTokens,
-    usage: Array.from(state.usageByMessageId, ([id, usage]) => [
-      id,
-      usage.inputTokens,
-      usage.outputTokens,
-      usage.cacheCreationTokens,
-      usage.cacheReadTokens,
-    ]),
-    lastUsageKey: state.lastUsageKey,
-    prevMainChainAt: optionalDateToJson(state.prevMainChainAt),
-    promptCacheAnchorAt: optionalDateToJson(state.promptCacheAnchorAt),
-    promptCacheTtlSeconds: state.promptCacheTtlSeconds,
-    promptCacheRequestId: state.promptCacheRequestId,
-    promptCacheRequestAnchorAt: optionalDateToJson(state.promptCacheRequestAnchorAt),
-    promptCachePendingRequestAt: optionalDateToJson(state.promptCachePendingRequestAt),
-    sessionStart: optionalDateToJson(state.sessionStart),
-    lastAssistantResponseAt: optionalDateToJson(state.lastAssistantResponseAt),
-    lastAssistantModel: sanitizeTranscriptModel(state.lastAssistantModel),
-  };
-}
-
-// The cache file is untrusted input: anything malformed throws and the caller
-// treats the entry as corrupt.
-function deserializeState(data: SerializedParserState): ParserState {
-  const usageByMessageId = new Map<string, SessionTokenUsage>();
-  for (const [id, input, output, cacheCreation, cacheRead] of data.usage.slice(-MESSAGE_USAGE_MAX)) {
-    const messageId = normalizeMessageId(id);
-    if (messageId !== null) {
-      usageByMessageId.set(messageId, {
-        inputTokens: normalizeTokenCount(input),
-        outputTokens: normalizeTokenCount(output),
-        cacheCreationTokens: normalizeTokenCount(cacheCreation),
-        cacheReadTokens: normalizeTokenCount(cacheRead),
-      });
-    }
-  }
-
-  const toolMap = new Map<string, ToolEntry>();
-  for (const tool of data.tools) {
-    toolMap.set(tool.id, {
-      ...tool,
-      startTime: dateFromJson(tool.startTime),
-      endTime: tool.endTime === undefined ? undefined : dateFromJson(tool.endTime),
-    });
-  }
-
-  const agentMap = new Map<string, AgentEntry>();
-  for (const agent of data.agents) {
-    agentMap.set(agent.id, {
-      ...agent,
-      model: sanitizeTranscriptModel(agent.model),
-      startTime: dateFromJson(agent.startTime),
-      endTime: agent.endTime === undefined ? undefined : dateFromJson(agent.endTime),
-    });
-  }
-
-  const queueCompletionMap = new Map<string, Date>();
-  for (const [id, at] of data.queueCompletions) {
-    const date = optionalDateFromJson(at);
-    if (typeof id === 'string' && date) {
-      queueCompletionMap.set(id, date);
-    }
-  }
-
-  const taskIdToIndex = new Map<string, number>();
-  for (const [id, index] of data.taskIds) {
-    if (typeof id === 'string' && Number.isInteger(index)) {
-      taskIdToIndex.set(id, index);
-    }
-  }
-
-  return {
-    toolMap,
-    skillSet: new Set(normalizeNameList(data.skills)),
-    mcpServerSet: new Set(normalizeNameList(data.mcpServers)),
-    mcpErrorSet: new Set(normalizeNameList(data.mcpErrors).slice(0, MCP_ERROR_SERVERS_MAX)),
-    agentMap,
-    latestTodos: data.todos.map((todo) => ({ ...todo })),
-    taskIdToIndex,
-    queueCompletionMap,
-    latestSlug: typeof data.slug === 'string' ? data.slug : undefined,
-    customTitle: typeof data.customTitle === 'string' ? data.customTitle : undefined,
-    latestAdvisorModel: typeof data.advisorModel === 'string' && data.advisorModel.length > 0
-      ? data.advisorModel.slice(0, ADVISOR_MODEL_MAX_LEN)
-      : undefined,
-    latestUltracodeActive: typeof data.ultracodeActive === 'boolean' ? data.ultracodeActive : undefined,
-    lastCompactBoundaryAt: optionalDateFromJson(data.lastCompactBoundaryAt),
-    lastCompactPostTokens: typeof data.lastCompactPostTokens === 'number' ? data.lastCompactPostTokens : undefined,
-    compactionCount: typeof data.compactionCount === 'number' && Number.isFinite(data.compactionCount) && data.compactionCount >= 0
-      ? Math.trunc(data.compactionCount)
-      : 0,
-    sessionTokens: normalizeSessionTokens(data.sessionTokens) ?? createParserState().sessionTokens,
-    usageByMessageId,
-    lastUsageKey: typeof data.lastUsageKey === 'string' ? data.lastUsageKey : undefined,
-    prevMainChainAt: optionalDateFromJson(data.prevMainChainAt),
-    promptCacheAnchorAt: optionalDateFromJson(data.promptCacheAnchorAt),
-    // Only a real tier is accepted back. Detection can produce nothing else, so
-    // any other value means a corrupt snapshot, and dropping it falls back to
-    // the default TTL instead of counting down against a fabricated one.
-    promptCacheTtlSeconds: isDetectedPromptCacheTtl(data.promptCacheTtlSeconds)
-      ? data.promptCacheTtlSeconds
-      : undefined,
-    promptCacheRequestId: normalizeRequestId(data.promptCacheRequestId),
-    promptCacheRequestAnchorAt: optionalDateFromJson(data.promptCacheRequestAnchorAt),
-    promptCachePendingRequestAt: optionalDateFromJson(data.promptCachePendingRequestAt),
-    sessionStart: optionalDateFromJson(data.sessionStart),
-    lastAssistantResponseAt: optionalDateFromJson(data.lastAssistantResponseAt),
-    lastAssistantModel: sanitizeTranscriptModel(data.lastAssistantModel),
-  };
-}
-
-function cloneState(state: ParserState): ParserState {
-  return deserializeState(serializeState(state));
-}
-
-// The parser state as the renderer sees it. Nothing here is written back into
-// `state`, which keeps standing for the file up to the last complete line.
-function finalizeState(state: ParserState): TranscriptData {
-  const agents = new Map<string, AgentEntry>();
-  for (const [id, agent] of state.agentMap) {
-    agents.set(id, { ...agent });
-  }
-
-  // Resolve agent completion: prefer queue-operation timestamps (accurate for
-  // background agents), fall back to tool_result timestamps (inline agents).
-  // Status is deferred so background agents show ◐ until they truly finish.
-  for (const [toolUseId, endTime] of state.queueCompletionMap) {
-    const agent = agents.get(toolUseId);
-    if (agent?.background) {
-      agent.endTime = endTime;
-      agent.status = 'completed';
-    }
-  }
-  for (const agent of agents.values()) {
-    if (agent.status === 'running' && agent.endTime) {
-      agent.status = 'completed';
-    }
-  }
-
-  // Promote the pending request only when it moves the clock forward. A record
-  // stamped before the response it follows is skew, and the earlier anchor is
-  // the one that cannot overstate how much cache lifetime is left.
-  const promptCacheAnchorAt = (
-    state.promptCachePendingRequestAt
-    && (
-      !state.promptCacheAnchorAt
-      || state.promptCachePendingRequestAt.getTime() > state.promptCacheAnchorAt.getTime()
-    )
-  )
-    ? state.promptCachePendingRequestAt
-    : state.promptCacheAnchorAt;
-
-  return {
-    tools: Array.from(state.toolMap.values(), (tool) => ({ ...tool })).slice(-20),
-    skills: Array.from(state.skillSet.values()),
-    mcpServers: Array.from(state.mcpServerSet.values()),
-    mcpErrors: Array.from(state.mcpErrorSet.values()),
-    agents: Array.from(agents.values()).slice(-10),
-    todos: state.latestTodos.map((todo) => ({ ...todo })),
-    sessionStart: state.sessionStart,
-    sessionName: state.customTitle ?? state.latestSlug,
-    lastAssistantResponseAt: state.lastAssistantResponseAt,
-    promptCacheAnchorAt,
-    promptCacheTtlSeconds: state.promptCacheTtlSeconds,
-    sessionTokens: { ...state.sessionTokens },
-    lastCompactBoundaryAt: state.lastCompactBoundaryAt,
-    lastCompactPostTokens: state.lastCompactPostTokens,
-    compactionCount: state.compactionCount,
-    advisorModel: state.latestAdvisorModel,
-    ultracodeActive: state.latestUltracodeActive,
-    lastAssistantModel: state.lastAssistantModel,
-  };
-}
-
-function readTranscriptCache(
-  transcriptPath: string,
-): { position: CachedTranscriptPosition; state: ParserState } | null {
-  try {
-    const cachePath = getTranscriptCachePath(transcriptPath, os.homedir());
-    if (!fs.lstatSync(path.dirname(cachePath)).isDirectory()) {
-      return null;
-    }
-    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as TranscriptCacheFile;
-    const position = parsed.transcript;
-    if (
-      parsed.version !== TRANSCRIPT_CACHE_VERSION
-      || !parsed.data
-      || parsed.transcriptPath !== transcriptPath
-      || !position
-      || typeof position.dev !== 'string'
-      || typeof position.ino !== 'string'
-      || typeof position.mtimeNs !== 'string'
-      || typeof position.verifyHash !== 'string'
-      || !Number.isSafeInteger(position.size)
-      || !Number.isSafeInteger(position.offset)
-      || position.offset < 0
-      || position.offset > position.size
-    ) {
-      return null;
-    }
-
-    return { position, state: deserializeState(parsed.data) };
-  } catch (err) {
-    debug('Failed to read transcript cache:', err instanceof Error ? err.message : err);
-    return null;
-  }
-}
-
-/**
- * True when the cached state still describes the start of the file as it is now,
- * so the bytes after `position.offset` are all that is new.
- *
- * Size and mtime unchanged is the cheap yes. Otherwise the file was appended to
- * (fine), truncated or rewritten in place (not fine), and the fingerprint of
- * the bytes before the offset tells those apart. A different inode is a
- * rotation.
- */
-function canResume(fd: number, position: CachedTranscriptPosition, current: TranscriptIdentity): boolean {
-  if (position.dev !== current.dev || position.ino !== current.ino || current.size < position.offset) {
-    return false;
-  }
-
-  if (position.size === current.size && position.mtimeNs === current.mtimeNs) {
-    return true;
-  }
-
-  return hashPrefix(fd, position.offset) === position.verifyHash;
-}
-
-/**
- * True when `cacheDir` is a real directory of ours, created if missing. A
- * symlinked or non-directory path is refused outright: the sweep deletes and
- * stamps files in it, and following a link would do that to files elsewhere.
- */
-function ensureCacheDir(cacheDir: string): boolean {
-  try {
-    if (!fs.lstatSync(cacheDir, { throwIfNoEntry: false })) {
-      fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    }
-    if (!fs.lstatSync(cacheDir).isDirectory()) {
-      debug('Transcript cache path is not a plain directory: %s', cacheDir);
-      return false;
-    }
-    fs.chmodSync(cacheDir, 0o700);
-  } catch (err) {
-    debug('Transcript cache directory is unusable:', err instanceof Error ? err.message : err);
-    return false;
-  }
-  return true;
-}
-
-function removeQuietly(file: string): void {
-  try {
-    fs.rmSync(file, { force: true });
-  } catch (err) {
-    debug('Failed to remove %s:', file, err instanceof Error ? err.message : err);
-  }
-}
-
-function readCachedTranscriptPath(file: string): string | null {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-  try {
-    const head = Buffer.alloc(CACHE_HEAD_READ_BYTES);
-    const read = fs.readSync(fd, head, 0, head.length, 0);
-    const match = /^\{"version":\d+,"transcriptPath":("(?:[^"\\]|\\.)*")/.exec(head.toString('utf8', 0, read));
-    return match ? JSON.parse(match[1]) as string : null;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-/**
- * Housekeeping for the cache directory, at most once per SWEEP_INTERVAL_MS: drop
- * entries whose transcript is gone (or that cannot be attributed to one),
- * abandoned temp files, and the least recently written entries beyond the size
- * bound. The entry that was just written is never dropped.
- */
-function sweepTranscriptCache(cacheDir: string, keepPath: string): void {
-  const marker = path.join(cacheDir, SWEEP_MARKER);
-  const now = Date.now();
-  try {
-    const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
-    if (stat && !stat.isFile()) {
-      debug('Transcript cache sweep marker is not a regular file; not sweeping');
-      return;
-    }
-    if (stat && now - stat.mtimeMs < SWEEP_INTERVAL_MS) {
-      return;
-    }
-    // O_NOFOLLOW and no truncation: the marker is only ever touched, never written.
-    const fd = fs.openSync(
-      marker,
-      fs.constants.O_WRONLY | fs.constants.O_CREAT | (fs.constants.O_NOFOLLOW ?? 0),
-      0o600,
-    );
-    try {
-      fs.futimesSync(fd, new Date(now), new Date(now));
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch (err) {
-    debug('Failed to stamp the transcript cache sweep marker:', err instanceof Error ? err.message : err);
-    return;
-  }
-
-  const entries: Array<{ file: string; size: number; mtimeMs: number }> = [];
-  for (const name of fs.readdirSync(cacheDir)) {
-    const file = path.join(cacheDir, name);
-    try {
-      const stat = fs.lstatSync(file);
-      if (!stat.isFile() || name === SWEEP_MARKER) {
-        continue;
-      }
-      if (name.endsWith('.tmp')) {
-        if (now - stat.mtimeMs > STALE_TEMP_FILE_MS) {
-          removeQuietly(file);
-        }
-        continue;
-      }
-      if (!name.endsWith('.json')) {
-        continue;
-      }
-      if (file !== keepPath) {
-        const transcriptPath = readCachedTranscriptPath(file);
-        if (transcriptPath === null || !fs.existsSync(transcriptPath)) {
-          removeQuietly(file);
-          continue;
-        }
-      }
-      entries.push({ file, size: stat.size, mtimeMs: stat.mtimeMs });
-    } catch (err) {
-      debug('Skipping transcript cache entry %s:', name, err instanceof Error ? err.message : err);
-    }
-  }
-
-  let total = entries.reduce((sum, entry) => sum + entry.size, 0);
-  entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
-  for (const entry of entries) {
-    if (total <= cacheLimits.maxTotalBytes) {
-      break;
-    }
-    if (entry.file !== keepPath) {
-      removeQuietly(entry.file);
-      total -= entry.size;
-    }
-  }
-}
-
-// Written to a private temp file and renamed into place, so a concurrent refresh
-// reads either the old entry or the new one, never a half-written file.
-function writeTranscriptCache(
-  transcriptPath: string,
-  position: CachedTranscriptPosition,
-  state: ParserState,
-): void {
-  try {
-    const cachePath = getTranscriptCachePath(transcriptPath, os.homedir());
-    const cacheDir = path.dirname(cachePath);
-    if (!ensureCacheDir(cacheDir)) {
-      return;
-    }
-    const payload: TranscriptCacheFile = {
-      version: TRANSCRIPT_CACHE_VERSION,
-      transcriptPath,
-      transcript: position,
-      data: serializeState(state),
-    };
-    const serialized = JSON.stringify(payload);
-    // The size bound covers the entry being written too: one that cannot fit
-    // is not kept, and the next refresh parses without it.
-    if (Buffer.byteLength(serialized) > cacheLimits.maxTotalBytes) {
-      debug('Transcript cache entry exceeds the cache size bound; not saving');
-      return;
-    }
-    const tempPath = `${cachePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-    try {
-      fs.writeFileSync(tempPath, serialized, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-      fs.renameSync(tempPath, cachePath);
-    } catch (err) {
-      removeQuietly(tempPath);
-      throw err;
-    }
-    sweepTranscriptCache(cacheDir, cachePath);
-  } catch (err) {
-    debug('Failed to write transcript cache:', err instanceof Error ? err.message : err);
-  }
-}
-
-function emptyTranscriptData(): TranscriptData {
-  return {
-    tools: [],
-    skills: [],
-    mcpServers: [],
-    mcpErrors: [],
-    agents: [],
-    todos: [],
-  };
-}
-
-// Insertion-ordered map that forgets its oldest key instead of growing past
-// `max`. Only the newest entries are ever displayed and a result normally
-// follows its call closely, so the bound is generous; applying it while
-// parsing, not only when saving, keeps the output a function of the file alone,
-// whether or not a cache was used to get there.
-function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
-  if (!map.has(key) && map.size >= max) {
-    const oldest = map.keys().next().value;
-    if (oldest !== undefined) {
-      map.delete(oldest);
-    }
-  }
-  map.set(key, value);
-}
-
-// Folds one transcript line into the state. Blank and malformed lines are
-// skipped, though both break a run of consecutive duplicate usage records.
-function processLine(state: ParserState, line: string): void {
-  if (!line.trim()) {
-    state.lastUsageKey = undefined;
-    return;
-  }
-
-  try {
-    const entry = JSON.parse(line) as TranscriptLine;
-    if (entry.type === 'custom-title' && typeof entry.customTitle === 'string') {
-      state.customTitle = entry.customTitle;
-    } else if (typeof entry.slug === 'string') {
-      state.latestSlug = entry.slug;
-    }
-    // Capture the advisor model from the top-level `advisorModel` field.
-    // Claude Code stamps this onto every *assistant* record after `/advisor`
-    // is set, so we restrict to that record type (matching the documented
-    // source) and the most recent occurrence reflects the current choice.
-    // Length is hard-capped so a malformed transcript cannot persist an
-    // unbounded value through the cache layer.
-    if (
-      entry.type === 'assistant'
-      && typeof entry.advisorModel === 'string'
-      && entry.advisorModel.length > 0
-    ) {
-      state.latestAdvisorModel = entry.advisorModel.slice(0, ADVISOR_MODEL_MAX_LEN);
-    }
-    // Current ultracode state, distinguishable only from the transcript
-    // (stdin reports it as plain `xhigh`). Two signals update this in file
-    // order, last wins: the self-correcting ultra_effort_enter/exit
-    // attachment (can lag a turn) and the immediate `/effort` command output.
-    if (entry.type === 'attachment') {
-      const attachmentType = entry.attachment?.type;
-      if (attachmentType === 'ultra_effort_enter') {
-        state.latestUltracodeActive = true;
-      } else if (attachmentType === 'ultra_effort_exit') {
-        state.latestUltracodeActive = false;
-      }
-    }
-    // The `/effort` command-output signal. Anchored at the start of a *user*
-    // record's string content, so prose quoting the phrase can't flip state.
-    // Brittle by necessity — couples to Claude Code's /effort wording; if that
-    // changes, the label falls back to the (laggier) attachments.
-    if (entry.type === 'user' && typeof entry.message?.content === 'string') {
-      const effortCommandMatch = entry.message.content.match(
-        /^<local-command-stdout>Set effort level to (\w+)/,
-      );
-      if (effortCommandMatch) {
-        state.latestUltracodeActive = effortCommandMatch[1].toLowerCase() === 'ultracode';
-      }
-    }
-    // Capture the actual model from the assistant message's `model` field.
-    // This reflects what the API actually served, which may differ from the
-    // model Claude Code thinks it's using (e.g. proxy redirect via cc-switch).
-    if (entry.type === 'assistant') {
-      const transcriptModel = sanitizeTranscriptModel(entry.message?.model);
-      if (transcriptModel) {
-        state.lastAssistantModel = transcriptModel;
-      }
-    }
-    // Accumulate token usage from assistant messages.
-    // Claude Code can write the same API response to the transcript 2-3 times
-    // (dual-logging). Prefer the API-response-level message.id so duplicates
-    // can be removed even when another record appears between them. Only
-    // bounded string IDs are retained, and the set is capped to keep a
-    // malformed transcript from growing memory without limit. Records with
-    // missing or invalid IDs keep the previous consecutive usage-fingerprint
-    // fallback.
-    if (entry.type === 'assistant' && entry.message?.usage) {
-      const usage = entry.message.usage;
-      const msgId = normalizeMessageId(entry.message.id);
-      const normalizedUsage: SessionTokenUsage = {
-        inputTokens: normalizeTokenCount(usage.input_tokens),
-        outputTokens: normalizeTokenCount(usage.output_tokens),
-        cacheCreationTokens: normalizeTokenCount(usage.cache_creation_input_tokens),
-        cacheReadTokens: normalizeTokenCount(usage.cache_read_input_tokens),
-      };
-
-      if (msgId !== null) {
-        state.lastUsageKey = undefined;
-        accumulateMessageUsage(state.usageByMessageId, msgId, normalizedUsage, state.sessionTokens);
-      } else {
-        const usageKey = `${usage.input_tokens}|${usage.output_tokens}|${usage.cache_creation_input_tokens}|${usage.cache_read_input_tokens}`;
-        const shouldCount = usageKey !== state.lastUsageKey;
-        state.lastUsageKey = usageKey;
-        if (shouldCount) {
-          state.sessionTokens.inputTokens += normalizedUsage.inputTokens;
-          state.sessionTokens.outputTokens += normalizedUsage.outputTokens;
-          state.sessionTokens.cacheCreationTokens += normalizedUsage.cacheCreationTokens;
-          state.sessionTokens.cacheReadTokens += normalizedUsage.cacheReadTokens;
-        }
-      }
-    } else {
-      state.lastUsageKey = undefined;
-    }
-    // Track Claude Code's compact_boundary marker. Both manual (/compact)
-    // and auto compaction emit this system entry with compactMetadata; we
-    // take the most recent one's timestamp so callers can distinguish a
-    // legitimate post-compact zero frame from a transient stdin glitch.
-    if (entry.type === 'system' && entry.subtype === 'compact_boundary') {
-      const ts = entry.timestamp ? new Date(entry.timestamp) : null;
-      if (ts && !Number.isNaN(ts.getTime())) {
-        state.compactionCount += 1;
-        if (!state.lastCompactBoundaryAt || ts.getTime() > state.lastCompactBoundaryAt.getTime()) {
-          state.lastCompactBoundaryAt = ts;
-          const post = entry.compactMetadata?.postTokens;
-          state.lastCompactPostTokens = typeof post === 'number' && Number.isFinite(post) && post >= 0
-            ? Math.trunc(post)
-            : undefined;
-        }
-      }
-    }
-    // Capture accurate background-agent completion timestamps from queue-operation entries.
-    // The tool_result timestamp in the parent transcript is written at launch time, not
-    // when the agent actually finishes, so we override with the enqueue timestamp.
-    if (entry.type === 'queue-operation' && entry.operation === 'enqueue' && entry.content) {
-      const taskIdMatch = entry.content.match(/<task-id>([^<]+)<\/task-id>/);
-      const toolUseIdMatch = entry.content.match(/<tool-use-id>([^<]+)<\/tool-use-id>/);
-      if (taskIdMatch && toolUseIdMatch && entry.timestamp) {
-        const ts = new Date(entry.timestamp);
-        if (!Number.isNaN(ts.getTime())) {
-          setBounded(state.queueCompletionMap, toolUseIdMatch[1], ts, MAX_QUEUE_COMPLETIONS);
-        }
-      }
-    }
-    // Prompt-cache clock, tracked apart from lastAssistantResponseAt so the
-    // last-response element keeps its current subagent-inclusive meaning.
-    //
-    // Two corrections live here. Subagent records are skipped, because a
-    // subagent runs against its own cache and does not refresh the main
-    // session's. And a response is anchored to the record it answers rather
-    // than to itself, because the cache lifetime starts with the request that
-    // reads or writes the cache — anchoring on the response would hand the
-    // session however long that response took to generate. Records sharing a
-    // requestId came from one request and so share one anchor.
-    if (entry.isSidechain !== true) {
-      const entryAt = entry.timestamp ? new Date(entry.timestamp) : null;
-      const entryHasTime = entryAt !== null && !Number.isNaN(entryAt.getTime());
-
-      if (entry.type === 'assistant' && entryHasTime) {
-        const requestId = normalizeRequestId(entry.requestId);
-        // An absent requestId (very old transcripts) makes every record its
-        // own request, which anchors to the preceding record — later than the
-        // true request start, but never later than the response itself.
-        if (requestId === undefined || requestId !== state.promptCacheRequestId) {
-          state.promptCacheRequestId = requestId;
-          state.promptCacheRequestAnchorAt = state.prevMainChainAt;
-        }
-        // No preceding record, or one stamped after the response it triggered:
-        // fall back to the response, which is the latest defensible anchor.
-        state.promptCacheAnchorAt = (
-          state.promptCacheRequestAnchorAt
-          && state.promptCacheRequestAnchorAt.getTime() <= entryAt.getTime()
-        )
-          ? state.promptCacheRequestAnchorAt
-          : entryAt;
-
-        const detectedTtl = detectPromptCacheTtlSeconds(entry.message?.usage?.cache_creation);
-        if (detectedTtl !== undefined) {
-          state.promptCacheTtlSeconds = detectedTtl;
-        }
-        // A response closes the request the pending anchor was holding.
-        state.promptCachePendingRequestAt = undefined;
-      }
-
-      // A request whose response has not been written yet has still already
-      // refreshed the cache, so the record that opened it is the live anchor.
-      // Only a record with no assistant record after it can be that opener,
-      // which is what keeps a user record carrying a skewed future timestamp
-      // from displacing the response it precedes in the file.
-      if (entry.type === 'user' && entryHasTime && isPromptCacheRequestStart(entry)) {
-        state.promptCachePendingRequestAt = entryAt;
-      }
-
-      if (entryHasTime) {
-        state.prevMainChainAt = entryAt;
-      }
-    }
-    processEntry(entry, state);
-  } catch (err) {
-    state.lastUsageKey = undefined;
-    debug('Skipping malformed transcript line:', err instanceof Error ? err.message : err);
-  }
-}
-
-// A line as the file holds it, minus the newline that ended it. Records are
-// separated by "\n"; a CRLF file ends its lines with "\r" and a bare "\r" also
-// separates lines, as it does for readline.
-function processTextLine(state: ParserState, line: string): void {
-  const text = line.endsWith('\r') ? line.slice(0, -1) : line;
-  if (!text.includes('\r')) {
-    processLine(state, text);
-    return;
-  }
-  for (const part of text.split('\r')) {
-    processLine(state, part);
-  }
-}
-
-// `text` is whole lines, each ended by a newline.
-function foldLines(state: ParserState, text: string): void {
-  const lines = text.split('\n');
-  lines.pop();
-  for (const line of lines) {
-    processTextLine(state, line);
-  }
-}
-
-/**
- * Folds the transcript from `startOffset` to its current end into `state`, one
- * chunk at a time. Only complete lines are folded; an unfinished last line is
- * handed back untouched so it can be read again from its start once the writer
- * finishes it.
- */
-function foldTranscriptBytes(
-  fd: number,
-  state: ParserState,
-  startOffset: number,
-): { offset: number; endPos: number; unfinished: Buffer } {
-  const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-  let position = startOffset;
-  let offset = startOffset;
-  let pending: Buffer[] = [];
-
-  for (;;) {
-    const read = fs.readSync(fd, chunk, 0, chunk.length, position);
-    if (read === 0) {
-      break;
-    }
-    position += read;
-
-    const view = chunk.subarray(0, read);
-    const lastNewline = view.lastIndexOf(0x0a);
-    if (lastNewline === -1) {
-      pending.push(Buffer.from(view));
-      continue;
-    }
-
-    const complete = Buffer.concat([...pending, view.subarray(0, lastNewline + 1)]);
-    pending = lastNewline + 1 < read ? [Buffer.from(view.subarray(lastNewline + 1))] : [];
-    offset += complete.length;
-    foldLines(state, complete.toString('utf8'));
-  }
-
-  return { offset, endPos: position, unfinished: Buffer.concat(pending) };
-}
-
-/**
- * The state as it would stand if the unfinished last line were complete, when it
- * already is a whole record that merely lacks its newline. The saved state never
- * includes it, so the newline arriving later cannot count it twice.
- */
-function withUnfinishedLine(state: ParserState, unfinished: Buffer): ParserState {
-  const text = unfinished.toString('utf8');
-  const trimmed = text.endsWith('\r') ? text.slice(0, -1) : text;
-  if (!trimmed.trim()) {
-    return state;
-  }
-  if (!trimmed.includes('\r')) {
-    try {
-      JSON.parse(trimmed);
-    } catch {
-      // Half written; nothing to show yet.
-      return state;
-    }
-  }
-
-  const view = cloneState(state);
-  processTextLine(view, text);
-  return view;
-}
-
-function refreshTranscript(fd: number, transcriptPath: string): TranscriptData {
-  const identity = identifyTranscript(fd);
-  if (!identity) {
-    return emptyTranscriptData();
-  }
-
-  const cached = readTranscriptCache(transcriptPath);
-  const resumed = cached !== null && canResume(fd, cached.position, identity) ? cached : null;
-  if (
-    resumed
-    && resumed.position.offset === identity.size
-    && resumed.position.size === identity.size
-    && resumed.position.mtimeNs === identity.mtimeNs
-  ) {
-    return finalizeState(resumed.state);
-  }
-
-  const state = resumed ? resumed.state : createParserState();
-  const startOffset = resumed ? resumed.position.offset : 0;
-  let folded: ReturnType<typeof foldTranscriptBytes> = { offset: startOffset, endPos: startOffset, unfinished: Buffer.alloc(0) };
-  let parsedCleanly = false;
-
-  try {
-    folded = foldTranscriptBytes(fd, state, startOffset);
-    parsedCleanly = true;
-  } catch (err) {
-    debug('Transcript read error, returning partial results:', err instanceof Error ? err.message : err);
-  }
-
-  // Nothing new was committed (an unfinished line is still growing, or the file
-  // was only touched): the saved entry is still correct, so leave it alone.
-  if (parsedCleanly && (!resumed || folded.offset > startOffset)) {
-    const verifyHash = hashPrefix(fd, folded.offset);
-    if (verifyHash !== null) {
-      writeTranscriptCache(transcriptPath, {
-        dev: identity.dev,
-        ino: identity.ino,
-        size: folded.endPos,
-        mtimeNs: identity.mtimeNs,
-        offset: folded.offset,
-        verifyHash,
-      }, state);
-    }
-  }
-
-  return finalizeState(parsedCleanly ? withUnfinishedLine(state, folded.unfinished) : state);
-}
-
-export async function parseTranscript(transcriptPath: string): Promise<TranscriptData> {
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) {
-    return emptyTranscriptData();
-  }
-
-  const canonicalTranscriptPath = canonicalizeTranscriptPath(transcriptPath);
-  if (!canonicalTranscriptPath) {
-    return emptyTranscriptData();
-  }
-
-  let fd: number;
-  try {
-    fd = fs.openSync(canonicalTranscriptPath, 'r');
-  } catch (err) {
-    debug('Failed to open transcript file %s:', canonicalTranscriptPath, err instanceof Error ? err.message : err);
-    return emptyTranscriptData();
-  }
-
-  try {
-    return refreshTranscript(fd, canonicalTranscriptPath);
-  } finally {
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // Nothing to recover: the descriptor is gone either way.
-    }
-  }
-}
-
-export function _setTranscriptCacheLimitsForTests(limits: { maxTotalBytes: number } | null): void {
-  cacheLimits = limits ?? { maxTotalBytes: DEFAULT_CACHE_MAX_TOTAL_BYTES };
-}
-
-function processEntry(entry: TranscriptLine, state: ParserState): void {
-  const { toolMap, skillSet, mcpServerSet, mcpErrorSet, agentMap, taskIdToIndex, latestTodos } = state;
-  const timestamp = entry.timestamp ? new Date(entry.timestamp) : new Date();
-  const hasValidTimestamp = !Number.isNaN(timestamp.getTime());
-
-  if (!state.sessionStart && entry.timestamp && hasValidTimestamp) {
-    state.sessionStart = timestamp;
-  }
-
-  if (entry.type === 'assistant' && entry.timestamp && hasValidTimestamp) {
-    state.lastAssistantResponseAt = timestamp;
-  }
-
-  const content = entry.message?.content;
-  if (!content || !Array.isArray(content)) return;
-
-  for (const block of content) {
-    if (block.type === 'tool_use' && block.id && block.name) {
-      const skillName = block.name === 'Skill'
-        ? normalizeSkillName(block.input?.skill)
-        : undefined;
-      if (skillName) {
-        skillSet.add(skillName);
-      }
-
-      const mcpServerName = extractMcpServerName(block.name);
-      if (mcpServerName) {
-        mcpServerSet.add(mcpServerName);
-      }
-
-      const toolEntry: ToolEntry = {
-        id: block.id,
-        name: block.name,
-        target: extractTarget(block.name, block.input),
-        status: 'running',
-        startTime: timestamp,
-      };
-
-      if (block.name === 'Task' || block.name === 'Agent') {
-        const input = block.input as Record<string, unknown>;
-        const agentEntry: AgentEntry = {
-          id: block.id,
-          type: (input?.subagent_type as string) ?? 'agent',
-          model: sanitizeTranscriptModel(input?.model),
-          description: (input?.description as string) ?? undefined,
-          status: 'running',
-          startTime: timestamp,
-          background: (input?.run_in_background as boolean) === true,
-        };
-        setBounded(agentMap, block.id, agentEntry, MAX_AGENT_STATE);
-      } else if (block.name === 'TodoWrite') {
-        const input = block.input as { todos?: TodoItem[] };
-        if (input?.todos && Array.isArray(input.todos)) {
-          // Build a FIFO queue of taskIds per content string, ordered by the
-          // old array position. Two todos that share the same content must
-          // each get their own taskId back after the rebuild, so we cannot
-          // collapse duplicates to one index.
-          const contentToTaskIds = new Map<string, string[]>();
-          const taskIdsByOldIndex: Array<[number, string]> = [];
-          for (const [taskId, idx] of taskIdToIndex) {
-            if (idx < latestTodos.length) {
-              taskIdsByOldIndex.push([idx, taskId]);
-            }
-          }
-          taskIdsByOldIndex.sort((a, b) => a[0] - b[0]);
-          for (const [idx, taskId] of taskIdsByOldIndex) {
-            const content = latestTodos[idx].content;
-            const ids = contentToTaskIds.get(content) ?? [];
-            ids.push(taskId);
-            contentToTaskIds.set(content, ids);
-          }
-
-          latestTodos.length = 0;
-          taskIdToIndex.clear();
-          latestTodos.push(...input.todos);
-
-          // Consume one queued taskId per new todo that matches by content,
-          // so duplicate-content items still each get their own taskId.
-          for (let i = 0; i < latestTodos.length; i++) {
-            const ids = contentToTaskIds.get(latestTodos[i].content);
-            if (ids && ids.length > 0) {
-              const taskId = ids.shift() as string;
-              taskIdToIndex.set(taskId, i);
-              if (ids.length === 0) {
-                contentToTaskIds.delete(latestTodos[i].content);
-              }
-            }
-          }
-        }
-      } else if (block.name === 'TaskCreate') {
-        const input = block.input as Record<string, unknown>;
-        const subject = typeof input?.subject === 'string' ? input.subject : '';
-        const description = typeof input?.description === 'string' ? input.description : '';
-        const content = subject || description || 'Untitled task';
-        const status = normalizeTaskStatus(input?.status) ?? 'pending';
-        latestTodos.push({ content, status });
-
-        const rawTaskId = input?.taskId;
-        const taskId = typeof rawTaskId === 'string' || typeof rawTaskId === 'number'
-          ? String(rawTaskId)
-          : block.id;
-        if (taskId) {
-          taskIdToIndex.set(taskId, latestTodos.length - 1);
-        }
-      } else if (block.name === 'TaskUpdate') {
-        const input = block.input as Record<string, unknown>;
-        const index = resolveTaskIndex(input?.taskId, taskIdToIndex, latestTodos);
-        if (index !== null) {
-          const status = normalizeTaskStatus(input?.status);
-          if (status) {
-            latestTodos[index].status = status;
-          }
-
-          const subject = typeof input?.subject === 'string' ? input.subject : '';
-          const description = typeof input?.description === 'string' ? input.description : '';
-          const content = subject || description;
-          if (content) {
-            latestTodos[index].content = content;
-          }
-        }
-      } else {
-        setBounded(toolMap, block.id, toolEntry, MAX_TOOL_STATE);
-      }
-    }
-
-    if (block.type === 'tool_result' && block.tool_use_id) {
-      const tool = toolMap.get(block.tool_use_id);
-      if (tool) {
-        tool.status = block.is_error ? 'error' : 'completed';
-        tool.endTime = timestamp;
-
-        // Track each server's latest observed result. Tool names are untrusted
-        // transcript data, so reuse the bounded terminal-safe extractor.
-        const mcpServerName = extractMcpServerName(tool.name);
-        if (mcpServerName) {
-          if (block.is_error) {
-            if (!mcpErrorSet.has(mcpServerName) && mcpErrorSet.size >= MCP_ERROR_SERVERS_MAX) {
-              const oldest = mcpErrorSet.values().next().value;
-              if (oldest !== undefined) mcpErrorSet.delete(oldest);
-            }
-            mcpErrorSet.add(mcpServerName);
-          } else {
-            mcpErrorSet.delete(mcpServerName);
-          }
-        }
-      }
-
-      const agent = agentMap.get(block.tool_use_id);
-      if (agent) {
-        // `resolvedModel` is the model the subagent actually ran on, so it wins
-        // over the caller's `model` input (an alias like "opus", and absent
-        // entirely whenever the subagent inherits the session model).
-        const resolvedModel = sanitizeTranscriptModel(entry.toolUseResult?.resolvedModel);
-        if (resolvedModel) {
-          agent.model = resolvedModel;
-        }
-        if (
-          entry.toolUseResult?.isAsync === true
-          || entry.toolUseResult?.status === 'async_launched'
-        ) {
-          agent.background = true;
-        }
-        if (!agent.background) {
-          agent.endTime = timestamp;
-        }
-      }
-    }
-  }
-}
-
-function extractTarget(toolName: string, input?: Record<string, unknown>): string | undefined {
+function toolTarget(toolName: string, input: Record<string, unknown> | undefined): string | undefined {
   if (!input) return undefined;
-
   switch (toolName) {
     case 'Read':
     case 'Write':
     case 'Edit':
-      return (input.file_path as string) ?? (input.path as string);
+      return text(input.file_path ?? input.path);
     case 'Glob':
-      return input.pattern as string;
     case 'Grep':
-      return input.pattern as string;
+      return text(input.pattern);
     case 'Skill':
-      return normalizeSkillName(input.skill);
-    case 'Bash':
-      if (typeof input.command !== 'string') {
-        return undefined;
-      }
-      const cmd = input.command.replace(/\s+/g, ' ').trim();
-      return cmd
-        ? cmd.length > 30
-          ? `${cmd.slice(0, 30).trimEnd()}...`
-          : cmd
-        : undefined;
+      return name(input.skill);
+    case 'Bash': {
+      const command = text(input.command)?.replace(/\s+/g, ' ').trim();
+      if (!command) return undefined;
+      return command.length > 30 ? `${truncateString(command, 30, '').trimEnd()}...` : command;
+    }
   }
   return undefined;
 }
 
-function normalizeSkillName(value: unknown): string | undefined {
-  return normalizeActivityName(value);
-}
-
-function extractMcpServerName(toolName: string): string | undefined {
-  const match = MCP_TOOL_NAME_PATTERN.exec(toolName);
-  if (!match) {
-    return undefined;
-  }
-
-  return normalizeActivityName(match[1]);
-}
-
-function resolveTaskIndex(
-  taskId: unknown,
-  taskIdToIndex: Map<string, number>,
-  latestTodos: TodoItem[]
-): number | null {
-  if (typeof taskId === 'string' || typeof taskId === 'number') {
-    const key = String(taskId);
-    const mapped = taskIdToIndex.get(key);
-    if (typeof mapped === 'number') {
-      return mapped;
-    }
-
-    if (/^\d+$/.test(key)) {
-      const numericIndex = Number.parseInt(key, 10) - 1;
-      if (numericIndex >= 0 && numericIndex < latestTodos.length) {
-        return numericIndex;
-      }
-    }
-  }
-
-  return null;
-}
-
-function normalizeTaskStatus(status: unknown): TodoItem['status'] | null {
-  if (typeof status !== 'string') return null;
-
+function taskStatus(status: unknown): TodoItem['status'] | null {
   switch (status) {
     case 'pending':
     case 'not_started':
@@ -1567,4 +110,593 @@ function normalizeTaskStatus(status: unknown): TodoItem['status'] | null {
     default:
       return null;
   }
+}
+
+function toTodo(value: unknown): TodoItem[] {
+  const todo = value as { content?: unknown; status?: unknown } | null;
+  const content = text(todo?.content);
+  const status = taskStatus(todo?.status);
+  return content && status ? [{ content, status }] : [];
+}
+
+class Parser {
+  // Every field must round-trip through save() and load(), or a resumed read loses it.
+  private tools = new Map<string, ToolEntry>();
+  private agents = new Map<string, AgentEntry>();
+  private skills = new Set<string>();
+  private mcpServers = new Set<string>();
+  private mcpErrors = new Set<string>();
+  private todos: TodoItem[] = [];
+  // Task id -> index in todos; -1 marks a task that was deleted or dropped by TodoWrite.
+  private taskIndex = new Map<string, number>();
+  // Claude Code numbers TaskCreate tasks 1, 2, 3... and never reuses a number.
+  private nextTaskId = 1;
+  private agentCompletions = new Map<string, Date>();
+  // Some task-notifications omit <tool-use-id>, carrying only <task-id> (= the
+  // launch toolUseResult's agentId). Map agentId -> toolUseId from the launch
+  // result so those notifications can still resolve completion.
+  private agentIdToToolUseId = new Map<string, string>();
+  // Claude Code logs one API response several times, sometimes non-adjacently, so usage
+  // is the per-field max per message id. Ids evicted to bound memory settle into `settled`.
+  private usageById = new Map<string, SessionTokenUsage>();
+  private settled: SessionTokenUsage = { ...ZERO_USAGE };
+  private lastIdlessUsage: string | undefined;
+  private data: TranscriptData = { ...emptyTranscript(), compactionCount: 0 };
+
+  line(raw: string): void {
+    let entry: Entry | null = null;
+    try {
+      entry = raw.trim() ? JSON.parse(raw) : null;
+    } catch {
+      // Malformed lines are skipped.
+    }
+    if (!entry || typeof entry !== 'object') {
+      this.lastIdlessUsage = undefined;
+      return;
+    }
+
+    const time = entry.timestamp ? new Date(entry.timestamp) : null;
+    const at = time && !Number.isNaN(time.getTime()) ? time : null;
+    if (at && !this.data.sessionStart) this.data.sessionStart = at;
+
+    if (entry.type === 'assistant') {
+      this.assistant(entry, at);
+    } else {
+      this.lastIdlessUsage = undefined;
+    }
+    if (entry.type === 'user' && typeof entry.message?.content === 'string') {
+      const effort = EFFORT_COMMAND.exec(entry.message.content);
+      if (effort) this.data.ultracodeActive = effort[1].toLowerCase() === 'ultracode';
+    }
+    if (entry.type === 'attachment') {
+      if (entry.attachment?.type === 'ultra_effort_enter') this.data.ultracodeActive = true;
+      if (entry.attachment?.type === 'ultra_effort_exit') this.data.ultracodeActive = false;
+    }
+    if (entry.type === 'system' && entry.subtype === 'compact_boundary' && at) {
+      this.data.compactionCount = (this.data.compactionCount ?? 0) + 1;
+      const post = entry.compactMetadata?.postTokens;
+      this.data.contextTokens = typeof post === 'number' && Number.isFinite(post) && post >= 0 ? Math.trunc(post) : undefined;
+    }
+    // A background agent's tool_result lands at launch; its completion is this enqueue,
+    // or (forked/resumed sessions) a queued_command attachment carrying the same notice.
+    const notice =
+      entry.type === 'queue-operation' && entry.operation === 'enqueue' ? entry.content
+      : entry.type === 'attachment' && entry.attachment?.type === 'queued_command' ? entry.attachment.prompt
+      : undefined;
+    if (typeof notice === 'string' && at) {
+      const taskId = /<task-id>([^<]+)<\/task-id>/.exec(notice)?.[1];
+      const toolUseId =
+        /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(notice)?.[1] ??
+        (taskId ? this.agentIdToToolUseId.get(taskId) : undefined);
+      // Both carriers can log the same notice; the earliest is when the agent finished.
+      // Background Bash and Monitor tasks send the same notice; only agents' are kept.
+      const prev = toolUseId && this.agentCompletions.get(toolUseId);
+      if (toolUseId && taskId && this.agents.has(toolUseId) && !(prev && prev <= at)) this.agentCompletions.set(toolUseId, at);
+    }
+
+    // Only real turns carry activity; api-request-blob lines replay earlier messages' blocks.
+    if ((entry.type === 'assistant' || entry.type === 'user') && Array.isArray(entry.message?.content)) {
+      for (const block of entry.message.content) {
+        if (block?.type === 'tool_use' && block.id && block.name) this.toolUse(block, at ?? new Date());
+        if (block?.type === 'tool_result' && block.tool_use_id) this.toolResult(block, entry, at ?? new Date());
+      }
+    }
+  }
+
+  private assistant(entry: Entry, at: Date | null): void {
+    if (at) this.data.lastAssistantResponseAt = at;
+    if (typeof entry.advisorModel === 'string' && entry.advisorModel) {
+      this.data.advisorModel = truncateString(entry.advisorModel, ADVISOR_MODEL_MAX_LEN, '');
+    }
+    const model = sanitizeTranscriptModel(entry.message?.model);
+    // Claude Code writes '<synthetic>' on assistant records it generates locally.
+    if (model && model !== '<synthetic>') this.data.lastAssistantModel = model;
+
+    const raw = entry.message?.usage;
+    if (!raw) {
+      this.lastIdlessUsage = undefined;
+      return;
+    }
+    const usage: SessionTokenUsage = {
+      inputTokens: count(raw.input_tokens),
+      outputTokens: count(raw.output_tokens),
+      cacheCreationTokens: count(raw.cache_creation_input_tokens),
+      cacheReadTokens: count(raw.cache_read_input_tokens),
+    };
+    // A main-conversation request always sends some context, so zero is a placeholder: gateways that
+    // write one record per content block give thinking blocks all-zero usage. Keep the last real size.
+    const contextTokens = usage.inputTokens + usage.cacheCreationTokens + usage.cacheReadTokens;
+    if (entry.isSidechain !== true && contextTokens > 0) {
+      this.data.contextTokens = contextTokens;
+    }
+
+    const id = entry.message?.id;
+    if (typeof id === 'string' && id && id.length <= MESSAGE_ID_MAX_LEN) {
+      this.lastIdlessUsage = undefined;
+      const previous = this.usageById.get(id);
+      this.usageById.set(id, previous ? maxUsage(previous, usage) : usage);
+      if (this.usageById.size > MESSAGE_IDS_MAX) {
+        const [oldestId, oldest] = this.usageById.entries().next().value as [string, SessionTokenUsage];
+        this.usageById.delete(oldestId);
+        addUsage(this.settled, oldest);
+      }
+      return;
+    }
+    // Without an id, only an identical record right after the previous one is a duplicate.
+    const fingerprint = JSON.stringify(usage);
+    if (fingerprint !== this.lastIdlessUsage) addUsage(this.settled, usage);
+    this.lastIdlessUsage = fingerprint;
+  }
+
+  private toolUse(block: Block, at: Date): void {
+    const toolName = block.name as string;
+    const input = block.input;
+    const skill = toolName === 'Skill' ? name(input?.skill) : undefined;
+    if (skill) this.skills.add(skill);
+    const server = mcpServer(toolName);
+    if (server) this.mcpServers.add(server);
+
+    if (toolName === 'Task' || toolName === 'Agent') {
+      this.agents.set(block.id as string, {
+        id: block.id as string,
+        type: (input?.subagent_type as string) ?? 'agent',
+        model: sanitizeTranscriptModel(input?.model),
+        description: (input?.description as string) ?? undefined,
+        status: 'running',
+        startTime: at,
+        background: input?.run_in_background === true,
+      });
+      if (cap(this.agents, AGENTS_KEPT)) {
+        // Completions and launch ids only matter for agents still tracked.
+        for (const id of this.agentCompletions.keys()) if (!this.agents.has(id)) this.agentCompletions.delete(id);
+        for (const [agentId, id] of this.agentIdToToolUseId) if (!this.agents.has(id)) this.agentIdToToolUseId.delete(agentId);
+      }
+    } else if (toolName === 'TodoWrite') {
+      if (Array.isArray(input?.todos)) this.replaceTodos(input.todos.flatMap(toTodo));
+    } else if (toolName === 'TaskCreate') {
+      const content = text(input?.subject) ?? text(input?.description);
+      this.todos.push({ content: content ?? 'Untitled task', status: taskStatus(input?.status) ?? 'pending' });
+      const numbered = String(this.nextTaskId++);
+      const explicit = typeof input?.taskId === 'string' || typeof input?.taskId === 'number' ? String(input.taskId) : null;
+      for (const id of explicit ? [explicit] : [numbered, block.id]) if (id) this.taskIndex.set(id, this.todos.length - 1);
+    } else if (toolName === 'TaskUpdate') {
+      const index = this.findTask(input?.taskId);
+      if (index === null) return;
+      const todo = this.todos[index];
+      if (input?.status === 'deleted') {
+        // Drop the task, retire its ids, and shift later tasks' ids up one.
+        this.todos.splice(index, 1);
+        this.moveTasks((i) => (i === index ? -1 : i > index ? i - 1 : i));
+        return;
+      }
+      const status = taskStatus(input?.status);
+      if (status) todo.status = status;
+      const content = text(input?.subject) ?? text(input?.description);
+      if (content) todo.content = content;
+    } else {
+      this.tools.set(block.id as string, {
+        id: block.id as string,
+        name: toolName,
+        target: toolTarget(toolName, input),
+        status: 'running',
+        startTime: at,
+      });
+      cap(this.tools, TOOLS_TRACKED);
+    }
+  }
+
+  private toolResult(block: Block, entry: Entry, at: Date): void {
+    const id = block.tool_use_id as string;
+    const tool = this.tools.get(id);
+    if (tool) {
+      tool.status = block.is_error ? 'error' : 'completed';
+      tool.endTime = at;
+      const server = mcpServer(tool.name);
+      // A call the user declined at the permission prompt is an error result too, but it says
+      // nothing about the server, so it leaves the server's state as it was.
+      const rejected = (entry.toolUseResult as unknown) === 'User rejected tool use';
+      if (server && block.is_error && !rejected) {
+        this.mcpErrors.add(server);
+        cap(this.mcpErrors, MCP_ERRORS_MAX);
+      } else if (server && !block.is_error) {
+        this.mcpErrors.delete(server);
+      }
+    }
+
+    const agent = this.agents.get(id);
+    if (agent) {
+      const agentId = (entry.toolUseResult as { agentId?: unknown } | undefined)?.agentId;
+      if (typeof agentId === 'string' && agentId) {
+        this.agentIdToToolUseId.set(agentId, id);
+        agent.agentId = agentId;
+      }
+      // resolvedModel is what the subagent actually ran on, so it beats the caller's alias.
+      agent.model = sanitizeTranscriptModel(entry.toolUseResult?.resolvedModel) ?? agent.model;
+      if (entry.toolUseResult?.isAsync === true || entry.toolUseResult?.status === 'async_launched') {
+        agent.background = true;
+      }
+      if (!agent.background) agent.endTime = at;
+    }
+  }
+
+  // TodoWrite replaces the list. Each todo takes over the ids of the first unclaimed old todo
+  // with the same content, so duplicate-content todos each keep their own; dropped todos' ids retire.
+  private replaceTodos(next: TodoItem[]): void {
+    const oldByContent = new Map<string, number[]>();
+    this.todos.forEach((todo, index) => oldByContent.set(todo.content, [...(oldByContent.get(todo.content) ?? []), index]));
+    const moved = new Map<number, number>();
+    next.forEach((todo, index) => {
+      const old = oldByContent.get(todo.content)?.shift();
+      if (old !== undefined) moved.set(old, index);
+    });
+    this.todos = [...next];
+    this.moveTasks((index) => moved.get(index) ?? -1);
+  }
+
+  // Points each live task id at its todo's new index, or retires it with -1 so it can't
+  // fall back to whichever task now holds its old position.
+  private moveTasks(to: (index: number) => number): void {
+    for (const [id, index] of this.taskIndex) if (index >= 0) this.taskIndex.set(id, to(index));
+  }
+
+  // TaskUpdate names a task by the id TaskCreate returned, or by its 1-based position.
+  // A retired id finds nothing rather than falling back to a position.
+  private findTask(taskId: unknown): number | null {
+    if (typeof taskId !== 'string' && typeof taskId !== 'number') return null;
+    const key = String(taskId);
+    const mapped = this.taskIndex.get(key);
+    if (mapped !== undefined) return mapped >= 0 ? mapped : null;
+    const position = /^\d+$/.test(key) ? Number(key) - 1 : -1;
+    return position >= 0 && position < this.todos.length ? position : null;
+  }
+
+  // Maps and Sets become arrays so the state round-trips through JSON.
+  save() {
+    return {
+      tools: [...this.tools],
+      agents: [...this.agents],
+      skills: [...this.skills],
+      mcpServers: [...this.mcpServers],
+      mcpErrors: [...this.mcpErrors],
+      todos: this.todos,
+      taskIndex: [...this.taskIndex],
+      nextTaskId: this.nextTaskId,
+      agentCompletions: [...this.agentCompletions],
+      agentIdToToolUseId: [...this.agentIdToToolUseId],
+      usageById: [...this.usageById],
+      settled: this.settled,
+      lastIdlessUsage: this.lastIdlessUsage,
+      data: this.data,
+    };
+  }
+
+  // `s` comes from JSON read with reviveDates; Map entries are [key, value] pairs the
+  // reviver can't see, so their Dates are rebuilt here.
+  static load(s: SavedState): Parser {
+    const parser = new Parser();
+    parser.tools = new Map(s.tools);
+    parser.agents = new Map(s.agents);
+    parser.skills = new Set(s.skills);
+    parser.mcpServers = new Set(s.mcpServers);
+    parser.mcpErrors = new Set(s.mcpErrors);
+    parser.todos = s.todos;
+    parser.taskIndex = new Map(s.taskIndex);
+    parser.nextTaskId = s.nextTaskId;
+    parser.agentCompletions = new Map(s.agentCompletions.map(([id, at]) => [id, new Date(at)]));
+    parser.agentIdToToolUseId = new Map(s.agentIdToToolUseId);
+    parser.usageById = new Map(s.usageById);
+    parser.settled = s.settled;
+    parser.lastIdlessUsage = s.lastIdlessUsage;
+    parser.data = s.data;
+    return parser;
+  }
+
+  finish(): TranscriptData {
+    for (const [id, endTime] of this.agentCompletions) {
+      const agent = this.agents.get(id);
+      if (agent?.background) agent.endTime = endTime;
+    }
+    for (const agent of this.agents.values()) {
+      if (agent.endTime) agent.status = 'completed';
+    }
+    const sessionTokens = { ...this.settled };
+    for (const usage of this.usageById.values()) addUsage(sessionTokens, usage);
+    return {
+      ...this.data,
+      tools: [...this.tools.values()].slice(-TOOLS_KEPT),
+      agents: [...this.agents.values()],
+      skills: [...this.skills],
+      mcpServers: [...this.mcpServers],
+      mcpErrors: [...this.mcpErrors],
+      todos: this.todos,
+      sessionTokens,
+    };
+  }
+}
+
+// The Date fields of ToolEntry, AgentEntry, and TranscriptData.
+const DATE_KEYS = new Set(['startTime', 'endTime', 'sessionStart', 'lastAssistantResponseAt']);
+type SavedState = ReturnType<Parser['save']>;
+const reviveDates = (key: string, value: unknown): unknown =>
+  DATE_KEYS.has(key) && typeof value === 'string' ? new Date(value) : value;
+
+/** Drops the oldest entries past `max`, returning whether any went. */
+function cap<K>(collection: Map<K, unknown> | Set<K>, max: number): boolean {
+  const over = collection.size > max;
+  for (const key of collection.keys()) {
+    if (collection.size <= max) break;
+    collection.delete(key);
+  }
+  return over;
+}
+
+function maxUsage(a: SessionTokenUsage, b: SessionTokenUsage): SessionTokenUsage {
+  return {
+    inputTokens: Math.max(a.inputTokens, b.inputTokens),
+    outputTokens: Math.max(a.outputTokens, b.outputTokens),
+    cacheCreationTokens: Math.max(a.cacheCreationTokens, b.cacheCreationTokens),
+    cacheReadTokens: Math.max(a.cacheReadTokens, b.cacheReadTokens),
+  };
+}
+
+// A transcript only grows, and a long session's runs to hundreds of MB, so each run
+// resumes from the last one's saved parser state instead of rereading the file (#816).
+interface Cursor {
+  version: string;
+  ino: number;
+  // Byte offset just past the last complete line the saved state has seen.
+  offset: number;
+  // Of the bytes before `offset`, so an early record rewritten in place is noticed.
+  fingerprint: string;
+  state: SavedState;
+}
+
+const CURSORS_KEPT = 32;
+const CHUNK_BYTES = 1 << 20;
+// A first read of a huge file can outlast Claude Code's wait, so it saves as it goes
+// and the next run carries on from there.
+const CHECKPOINT_BYTES = 32 << 20;
+const NEWLINE = 0x0a;
+
+// A release may parse differently, so its state starts over.
+let hudVersion: string | undefined;
+function getHudVersion(): string {
+  if (hudVersion === undefined) {
+    try {
+      hudVersion = String(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+    } catch {
+      hudVersion = '';
+    }
+  }
+  return hudVersion;
+}
+
+function cursorPath(dataDir: string, transcriptPath: string): string {
+  const key = createHash('sha256').update(path.resolve(transcriptPath)).digest('hex');
+  return path.join(dataDir, 'transcript-cursors', `${key}.json`);
+}
+
+function readCursor(file: string): Cursor | null {
+  let cursor: Partial<Cursor> | null;
+  try {
+    cursor = JSON.parse(fs.readFileSync(file, 'utf8'), reviveDates);
+  } catch {
+    return null;
+  }
+  if (typeof cursor !== 'object' || cursor === null) return null;
+  if (cursor.version !== getHudVersion() || typeof cursor.ino !== 'number') return null;
+  if (typeof cursor.offset !== 'number' || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0) return null;
+  // '' is what fingerprint() returns when it cannot read, so it never vouches for a resume.
+  if (typeof cursor.fingerprint !== 'string' || cursor.fingerprint === '') return null;
+  return cursor as Cursor;
+}
+
+function writeCursor(file: string, cursor: Cursor): void {
+  try {
+    const dir = path.dirname(file);
+    const isNew = !fs.existsSync(file);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(cursor), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    if (isNew) pruneCursors(dir);
+  } catch (err) {
+    // Without a cursor the next run just rereads the whole file.
+    debug('Transcript cursor write failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+// Keeps the 32 most recently written files, stray temp files from a killed run included.
+function pruneCursors(dir: string): void {
+  const files = fs.readdirSync(dir).map((name) => path.join(dir, name));
+  if (files.length <= CURSORS_KEPT) return;
+  const byAge = files.map((file) => ({ file, mtime: fs.statSync(file).mtimeMs })).sort((a, b) => a.mtime - b.mtime);
+  for (const { file } of byAge.slice(0, files.length - CURSORS_KEPT)) fs.rmSync(file, { force: true });
+}
+
+// A rewrite that keeps the byte before the offset a newline slips past that check, so the saved state also
+// holds a hash of the bytes before the offset: all of them up to 1 MiB, then 16 evenly spaced 4 KiB windows.
+// A rewrite of a larger file that leaves every window intact is the accepted blind spot.
+const FINGERPRINT_WHOLE = 1 << 20;
+const FINGERPRINT_WINDOWS = 16;
+const FINGERPRINT_WINDOW_BYTES = 4096;
+
+function fingerprint(file: fs.promises.FileHandle, end: number): string {
+  try {
+    const spans: Array<[number, number]> = end <= FINGERPRINT_WHOLE
+      ? [[0, end]]
+      : Array.from({ length: FINGERPRINT_WINDOWS }, (_, i): [number, number] =>
+        [Math.floor((i * (end - FINGERPRINT_WINDOW_BYTES)) / (FINGERPRINT_WINDOWS - 1)), FINGERPRINT_WINDOW_BYTES]);
+    const hash = createHash('sha256');
+    for (const [start, length] of spans) {
+      const buffer = Buffer.alloc(length);
+      hash.update(buffer.subarray(0, fs.readSync(file.fd, buffer, 0, length, start)));
+    }
+    return hash.digest('hex');
+  } catch {
+    // Matches nothing, so the next run rereads the file.
+    return '';
+  }
+}
+
+// The saved state still fits the file only if it is the same file, no shorter, the offset still
+// sits just past a newline (a rewritten file usually breaks that), and the bytes before it are as they were.
+async function resumes(file: fs.promises.FileHandle, stat: fs.Stats, cursor: Cursor): Promise<boolean> {
+  if (cursor.ino !== stat.ino || cursor.offset > stat.size) return false;
+  if (cursor.offset === 0) return true;
+  const { bytesRead, buffer } = await file.read(Buffer.alloc(1), 0, 1, cursor.offset - 1);
+  return bytesRead === 1 && buffer[0] === NEWLINE && cursor.fingerprint === fingerprint(file, cursor.offset);
+}
+
+/**
+ * Feeds each complete line from `start` on, with the offset just past it. Returns the
+ * offset after the last newline and the unterminated rest.
+ */
+async function readLines(
+  file: fs.promises.FileHandle,
+  start: number,
+  onLine: (line: string, end: number) => void,
+): Promise<{ end: number; rest: string }> {
+  const buffer = Buffer.alloc(CHUNK_BYTES);
+  let pending: Buffer[] = [];
+  let end = start;
+  let position = start;
+  while (true) {
+    let bytesRead: number;
+    try {
+      ({ bytesRead } = await file.read(buffer, 0, CHUNK_BYTES, position));
+    } catch (err) {
+      // A read cut short still renders, and saves, what was parsed.
+      debug('Transcript read failed:', err instanceof Error ? err.message : err);
+      break;
+    }
+    if (bytesRead === 0) break;
+    const chunk = buffer.subarray(0, bytesRead);
+    let from = 0;
+    let newline: number;
+    while ((newline = chunk.indexOf(NEWLINE, from)) !== -1) {
+      const piece = chunk.subarray(from, newline);
+      end = position + newline + 1;
+      onLine((pending.length > 0 ? Buffer.concat([...pending, piece]) : piece).toString('utf8'), end);
+      pending = [];
+      from = newline + 1;
+    }
+    // Copied, since the buffer is reused for the next chunk.
+    if (from < bytesRead) pending.push(Buffer.from(chunk.subarray(from)));
+    position += bytesRead;
+  }
+  return { end, rest: Buffer.concat(pending).toString('utf8') };
+}
+
+/** Parses from `offset` to the end, saving the state as it goes. */
+async function parseFrom(
+  file: fs.promises.FileHandle,
+  parser: Parser,
+  offset: number,
+  save: (parser: Parser, offset: number) => void,
+): Promise<TranscriptData> {
+  let saved = offset;
+  const { end, rest } = await readLines(file, offset, (line, lineEnd) => {
+    parser.line(line);
+    if (lineEnd - saved >= CHECKPOINT_BYTES) {
+      save(parser, lineEnd);
+      saved = lineEnd;
+    }
+  });
+  if (end > saved) save(parser, end);
+  // An unterminated last line may still be being written: it counts for this
+  // render but isn't saved, and the next run reads it again once it ends.
+  if (rest) parser.line(rest);
+  return parser.finish();
+}
+
+export async function parseTranscript(transcriptPath: string, dataDir: string): Promise<TranscriptData> {
+  let file: fs.promises.FileHandle;
+  try {
+    // Checked before opening, which would block on a pipe.
+    if (!transcriptPath || !(await fs.promises.stat(transcriptPath)).isFile()) return emptyTranscript();
+    file = await fs.promises.open(transcriptPath, 'r');
+  } catch {
+    return emptyTranscript();
+  }
+  try {
+    const stat = await file.stat();
+    const cursorFile = cursorPath(dataDir, transcriptPath);
+    const save = (parser: Parser, offset: number): void =>
+      writeCursor(cursorFile, { version: getHudVersion(), ino: stat.ino, offset, fingerprint: fingerprint(file, offset), state: parser.save() });
+    const cursor = readCursor(cursorFile);
+    if (cursor && (await resumes(file, stat, cursor))) {
+      try {
+        return await parseFrom(file, Parser.load(cursor.state), cursor.offset, save);
+      } catch (err) {
+        debug('Saved transcript state unusable, rereading:', err instanceof Error ? err.message : err);
+      }
+    }
+    return await parseFrom(file, new Parser(), 0, save);
+  } catch (err) {
+    debug('Transcript read failed:', err instanceof Error ? err.message : err);
+    return emptyTranscript();
+  } finally {
+    await file.close();
+  }
+}
+
+// The id comes from the transcript and names a file, so only a plain token is used.
+const AGENT_ID = /^[\w-]{1,64}$/;
+
+/** A subagent's effort, from the first assistant record of `<session>/subagents/agent-<id>.jsonl`. */
+async function subagentEffort(subagentsDir: string, agentId: string): Promise<string | undefined> {
+  if (!AGENT_ID.test(agentId)) return undefined;
+  const file = path.join(subagentsDir, `agent-${agentId}.jsonl`);
+  try {
+    // Checked before opening, which would block on a pipe.
+    if (!(await fs.promises.stat(file)).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+  // A stream rather than readLines, so the scan stops at the first reply.
+  const input = fs.createReadStream(file);
+  try {
+    for await (const raw of readline.createInterface({ input, crlfDelay: Infinity })) {
+      let entry: { type?: unknown; effort?: unknown } | null = null;
+      try {
+        entry = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (entry?.type === 'assistant') return typeof entry.effort === 'string' ? entry.effort : undefined;
+    }
+  } catch {
+    // Gone mid-read.
+  } finally {
+    input.destroy();
+  }
+  return undefined;
+}
+
+/** Sets each agent's effort in place; agents without a known id or first reply stay without one. */
+export async function addSubagentEfforts(subagentsDir: string, agents: AgentEntry[]): Promise<void> {
+  await Promise.all(agents.map(async (agent) => {
+    if (agent.agentId) agent.effort = await subagentEffort(subagentsDir, agent.agentId);
+  }));
 }

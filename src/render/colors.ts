@@ -1,4 +1,5 @@
-import type { HudColorName, HudColorValue, HudColorOverrides } from '../config.js';
+import type { HudColorName, HudColorValue, HudColorOverrides, UsageValueMode } from '../config.ts';
+import { isPaceAlert, type UsagePace } from '../usage-pace.ts';
 
 export const RESET = '\x1b[0m';
 
@@ -80,10 +81,6 @@ export function dim(text: string): string {
   return colorize(text, DIM);
 }
 
-export function claudeOrange(text: string): string {
-  return colorize(text, CLAUDE_ORANGE);
-}
-
 export function model(text: string, colors?: Partial<HudColorOverrides>): string {
   return withOverride(text, colors?.model, CYAN);
 }
@@ -116,7 +113,7 @@ export function critical(text: string, colors?: Partial<HudColorOverrides>): str
   return colorize(text, resolveAnsi(colors?.critical, RED));
 }
 
-export interface ContextThresholds {
+interface ContextThresholds {
   warning?: number;
   critical?: number;
 }
@@ -133,51 +130,83 @@ export function getContextColor(
   return resolveAnsi(colors?.context, GREEN);
 }
 
-export function getQuotaColor(percent: number, colors?: Partial<HudColorOverrides>): string {
-  if (percent >= 90) return resolveAnsi(colors?.critical, RED);
-  if (percent >= 75) return resolveAnsi(colors?.usageWarning, BRIGHT_MAGENTA);
+/**
+ * Usage-window colour: the more severe of the used-percentage band and the
+ * consumption pace (when pace is given).
+ */
+export function getQuotaColor(
+  percent: number,
+  colors?: Partial<HudColorOverrides>,
+  pace: UsagePace | null = null,
+): string {
+  if (percent >= 90 || pace === 'critical') return resolveAnsi(colors?.critical, RED);
+  if (percent >= 75 || pace === 'warning') return resolveAnsi(colors?.usageWarning, BRIGHT_MAGENTA);
   return resolveAnsi(colors?.usage, BRIGHT_BLUE);
 }
 
 /**
- * Remaining-capacity "battery" palette, matching the Night Owl capacity meter.
- * Keyed on REMAINING percent: the color cools
- * toward cyan-green as capacity rises and warms toward red as it drains.
+ * Remaining-capacity palette, keyed on what is left: it cools toward cyan-green as capacity
+ * rises and warms toward red as it drains. Used by `usageValue: remaining` in place of
+ * the used-share colours and `colors.usage*`.
  */
 const USAGE_METER = {
-  empty: '#637777', // depleted (gray)
-  plenty: '#7fdbca', // >= 80% left (cyan-green)
-  good: '#addb67', // >= 60% left (green)
-  fair: '#ecc48d', // >= 40% left (sand)
-  low: '#f78c6c', // >= 20% left (orange)
-  critical: '#f07178', // < 20% left (red)
+  empty: '#637777', // nothing left
+  plenty: '#7fdbca', // 80% or more left
+  good: '#addb67', // 60% or more
+  fair: '#ecc48d', // 40% or more
+  low: '#f78c6c', // 20% or more
+  critical: '#f07178', // under 20%
 } as const;
 
-export function usageMeterColor(remainingPercent: number | null): string {
-  if (remainingPercent === null || !Number.isFinite(remainingPercent)) {
-    return BRIGHT_BLUE;
-  }
-  if (remainingPercent <= 0) return hexToAnsi(USAGE_METER.empty);
-  if (remainingPercent >= 80) return hexToAnsi(USAGE_METER.plenty);
-  if (remainingPercent >= 60) return hexToAnsi(USAGE_METER.good);
-  if (remainingPercent >= 40) return hexToAnsi(USAGE_METER.fair);
-  if (remainingPercent >= 20) return hexToAnsi(USAGE_METER.low);
+function usageMeterColor(usedPercent: number): string {
+  const remaining = 100 - usedPercent;
+  if (remaining <= 0) return hexToAnsi(USAGE_METER.empty);
+  if (remaining >= 80) return hexToAnsi(USAGE_METER.plenty);
+  if (remaining >= 60) return hexToAnsi(USAGE_METER.good);
+  if (remaining >= 40) return hexToAnsi(USAGE_METER.fair);
+  if (remaining >= 20) return hexToAnsi(USAGE_METER.low);
   return hexToAnsi(USAGE_METER.critical);
 }
 
+/**
+ * A usage window's percentage (or remaining percentage) in its quota colour,
+ * followed by a ▲ in the pace colour when pace is amber/red.
+ */
+export function formatQuotaPercent(
+  percent: number | null,
+  colors?: Partial<HudColorOverrides>,
+  mode: UsageValueMode = 'percent',
+  pace: UsagePace | null = null,
+): string {
+  if (percent === null) {
+    return label('--', colors);
+  }
+  const color = mode === 'remaining' ? usageMeterColor(percent) : getQuotaColor(percent, colors, pace);
+  const displayPercent = mode === 'remaining' ? Math.max(0, 100 - percent) : percent;
+  // The marker takes the pace's own colour, which the percent band may outrank.
+  const marker = isPaceAlert(pace) ? ` ${colorize('▲', getQuotaColor(0, colors, pace))}` : '';
+  const suffix = mode === 'remaining' ? ' left' : '';
+  return `${color}${displayPercent}%${suffix}${RESET}${marker}`;
+}
+
+/**
+ * A usage bar. `percent` is the used share; null is an unknown quota and stays empty. In
+ * `remaining` mode the bar drains as capacity is used, so it is filled by what is left.
+ */
 export function quotaBar(
-  percent: number,
+  percent: number | null,
   width: number = 10,
   colors?: Partial<HudColorOverrides>,
-  colorOverride?: string,
+  pace: UsagePace | null = null,
+  mode: UsageValueMode = 'percent',
 ): string {
   const safeWidth = Number.isFinite(width) ? Math.max(0, Math.round(width)) : 0;
-  const safePercent = Number.isFinite(percent) ? Math.min(100, Math.max(0, percent)) : 0;
-  const filled = Math.round((safePercent / 100) * safeWidth);
+  const known = percent !== null && Number.isFinite(percent);
+  const used = known ? Math.min(100, Math.max(0, percent)) : 0;
+  const fill = !known ? 0 : mode === 'remaining' ? 100 - used : used;
+  const filled = Math.round((fill / 100) * safeWidth);
   const empty = safeWidth - filled;
-  // Bar length reflects `percent`; an explicit colorOverride lets battery/"remaining"
-  // mode fill by remaining while coloring by the remaining-capacity palette.
-  const color = colorOverride ?? getQuotaColor(safePercent, colors);
+  const color = mode === 'remaining' ? usageMeterColor(used) : getQuotaColor(used, colors, pace);
   const filledChar = colors?.barFilled ?? '█';
   const emptyChar = colors?.barEmpty ?? '░';
   return `${color}${filledChar.repeat(filled)}${DIM}${emptyChar.repeat(empty)}${RESET}`;
