@@ -42,6 +42,33 @@ configuration or offered upstream without changing its meaning.
   [docs/cross-harness-status.md](docs/cross-harness-status.md) for the
   matching native Codex preset.
 
+## Fork-only in-process render
+
+Upstream renders in two processes: `hud.mjs` starts the logic in a caged Node
+child under the permission model, and under Bun it first relays the whole run
+to Node. Measured on synthetic payloads that is about 0.3 s of CPU per
+refresh against about 0.1 s for the previous single process, paid by every
+Claude session on a host. With `CLAUDE_HUD_IN_PROCESS=1`, Bun renders in its
+own process through the same logic (`respond` in `src/main.ts`) and the same
+collector probes, at about 1.05x to 1.2x of the old cost. It applies only
+under Bun; Node and the `/hud` subcommands keep the cage. The trade-off is
+that logic then runs with the host user's own permissions instead of inside
+the cage, so use it only on hosts the maintainer controls; credentials are
+still reduced to what the cage shows (`scrubEnv`). Upstream has no equivalent
+and the cage is its security boundary, so this stays fork-only and off by
+default.
+
+## Fork-only transcript check
+
+Upstream's transcript cursor resumes when the saved offset is still just past
+a newline. The fork also stores a fingerprint of the bytes before the offset
+(all of them up to 1 MiB, then 16 evenly spaced 4 KiB windows) and rereads the
+transcript when it differs, so an early record rewritten in place cannot leave
+stale totals behind. A rewrite of a larger file that leaves every sampled
+window intact is the accepted blind spot. It is a bounded hardening of upstream
+logic with no configuration to express it; offer it upstream before carrying it
+longer than one sync.
+
 ## Host statusline wiring
 
 Full host installation (bun, checkout, `statusLine`, and the standard display
@@ -57,8 +84,9 @@ directly at a local checkout:
 That path is the only thing that delivers the fork's rendering changes. The
 installed `claude-hud` plugin supplies the `/hud` skill only; it does not feed
 the statusline, and the skill's files are identical to upstream's, so the
-marketplace a host installs from does not affect what the HUD renders. The HUD
-logic runs on Node 22.18+ even when Bun launches it.
+marketplace a host installs from does not affect what the HUD renders. Unless
+the in-process render below is selected, the HUD logic runs on Node 22.18+
+even when Bun launches it.
 
 - Do not run `hud install` (the `/hud` skill's install step) on a host wired
   this way. It copies a launcher to `<config dir>/plugins/claude-hud/` and

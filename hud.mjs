@@ -134,6 +134,15 @@ export function cageEnv(env = process.env) {
   return caged;
 }
 
+// What logic may know of credentials, from cageEnv, applied to a live environment for the in-process path.
+export function scrubEnv(env = process.env) {
+  const caged = cageEnv(env);
+  for (const name of ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_BASE_URL']) {
+    if (typeof caged[name] === 'string') env[name] = caged[name];
+    else delete env[name];
+  }
+}
+
 /**
  * Node flags for the cage. Never --allow-child-process, --allow-worker, --allow-addons or --allow-wasi.
  * --disallow-code-generation-from-strings only stops eval and new Function. It is no wall: logic could
@@ -245,6 +254,25 @@ export async function runCage({ stdin = null, now = Date.now(), probes = async (
   });
 }
 
+// The fork's opt-in. Under Bun, CLAUDE_HUD_IN_PROCESS=1 renders in this process instead of relaying to Node and
+// caging logic in a second process, which costs about three times the CPU per refresh on a loaded host. Logic then
+// runs with this process's own permissions, so use it only on a host you trust. Node keeps the cage whatever the
+// variable says, and subcommands always run caged.
+export const inProcessRequested = (env = process.env) => Boolean(process.versions.bun) && env.CLAUDE_HUD_IN_PROCESS === '1';
+
+async function runInProcess({ stdin, now, probes, paths, env }) {
+  let dataDir = null;
+  try {
+    dataDir = collector.prepareDataDir(paths);
+  } catch { /* a read-only home only costs the caches and the cost ledger */ }
+  if (dataDir && isInside(dataDir, fs.realpathSync(ROOT))) dataDir = null;
+  const named = collector.logicPaths(paths, stdin);
+  if (dataDir) named.data = dataDir;
+  scrubEnv(env);
+  const { respond } = await import(pathToFileURL(LOGIC).href);
+  return respond({ stdin, now, paths: named }, probes);
+}
+
 // Bun has no permission model, so logic always runs on Node: hand the whole run to `node`, found the
 // way the collector finds git (on Windows, only in absolute PATH entries, never the repo's folder).
 function relayToNode(argv) {
@@ -319,10 +347,10 @@ async function runCommand(name, args, { paths, env }) {
 export async function main({ argv = process.argv, env = process.env } = {}) {
   const command = COMMANDS.includes(argv[2]) ? argv[2] : null;
   if (!command && isHudDisabled(env)) return;
-  if (process.versions.bun) return relayToNode(argv);
+  if (process.versions.bun && (command || !inProcessRequested(env))) return relayToNode(argv);
   const paths = collector.claudePaths(env);
   if (command) return runCommand(command, argv.slice(3), { paths, env });
-  if (!collector.isNodeSupported(process.versions.node)) {
+  if (!process.versions.bun && !collector.isNodeSupported(process.versions.node)) {
     collector.writeHeartbeat(paths, { outcome: 'upgrade', env });
     return print([upgradeLine(process.version)]);
   }
@@ -334,7 +362,7 @@ export async function main({ argv = process.argv, env = process.env } = {}) {
     const setting = collector.userSettings(paths);
     const usage = collector.usagePaths(paths, env, setting);
     const probes = collector.createProbes({ cwd: stdin?.cwd, argv, env, usage, early: collector.probesToStart(setting) });
-    const output = await runCage({ stdin, now, probes, env });
+    const output = await (process.versions.bun ? runInProcess({ stdin, now, probes, paths, env }) : runCage({ stdin, now, probes, env }));
     if (output.snapshot) collector.writeUsageSnapshot(usage.write, output.snapshot);
     print(output.lines, stdin);
     // Without input this is a person running the command by hand; keep Claude Code's last render.

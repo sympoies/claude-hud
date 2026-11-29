@@ -466,6 +466,8 @@ interface Cursor {
   ino: number;
   // Byte offset just past the last complete line the saved state has seen.
   offset: number;
+  // Of the bytes before `offset`, so an early record rewritten in place is noticed.
+  fingerprint: string;
   state: SavedState;
 }
 
@@ -504,6 +506,7 @@ function readCursor(file: string): Cursor | null {
   if (typeof cursor !== 'object' || cursor === null) return null;
   if (cursor.version !== getHudVersion() || typeof cursor.ino !== 'number') return null;
   if (typeof cursor.offset !== 'number' || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0) return null;
+  if (typeof cursor.fingerprint !== 'string') return null;
   return cursor as Cursor;
 }
 
@@ -530,13 +533,38 @@ function pruneCursors(dir: string): void {
   for (const { file } of byAge.slice(0, files.length - CURSORS_KEPT)) fs.rmSync(file, { force: true });
 }
 
-// The saved state still fits the file only if it is the same file, no shorter, and the
-// offset still sits just past a newline (a rewritten file usually breaks that).
+// A rewrite that keeps the byte before the offset a newline slips past that check, so the saved state also
+// holds a hash of the bytes before the offset: all of them up to 1 MiB, then 16 evenly spaced 4 KiB windows.
+// A rewrite of a larger file that leaves every window intact is the accepted blind spot.
+const FINGERPRINT_WHOLE = 1 << 20;
+const FINGERPRINT_WINDOWS = 16;
+const FINGERPRINT_WINDOW_BYTES = 4096;
+
+function fingerprint(file: fs.promises.FileHandle, end: number): string {
+  try {
+    const spans: Array<[number, number]> = end <= FINGERPRINT_WHOLE
+      ? [[0, end]]
+      : Array.from({ length: FINGERPRINT_WINDOWS }, (_, i): [number, number] =>
+        [Math.floor((i * (end - FINGERPRINT_WINDOW_BYTES)) / (FINGERPRINT_WINDOWS - 1)), FINGERPRINT_WINDOW_BYTES]);
+    const hash = createHash('sha256');
+    for (const [start, length] of spans) {
+      const buffer = Buffer.alloc(length);
+      hash.update(buffer.subarray(0, fs.readSync(file.fd, buffer, 0, length, start)));
+    }
+    return hash.digest('hex');
+  } catch {
+    // Matches nothing, so the next run rereads the file.
+    return '';
+  }
+}
+
+// The saved state still fits the file only if it is the same file, no shorter, the offset still
+// sits just past a newline (a rewritten file usually breaks that), and the bytes before it are as they were.
 async function resumes(file: fs.promises.FileHandle, stat: fs.Stats, cursor: Cursor): Promise<boolean> {
   if (cursor.ino !== stat.ino || cursor.offset > stat.size) return false;
   if (cursor.offset === 0) return true;
   const { bytesRead, buffer } = await file.read(Buffer.alloc(1), 0, 1, cursor.offset - 1);
-  return bytesRead === 1 && buffer[0] === NEWLINE;
+  return bytesRead === 1 && buffer[0] === NEWLINE && cursor.fingerprint === fingerprint(file, cursor.offset);
 }
 
 /**
@@ -614,7 +642,7 @@ export async function parseTranscript(transcriptPath: string, dataDir: string): 
     const stat = await file.stat();
     const cursorFile = cursorPath(dataDir, transcriptPath);
     const save = (parser: Parser, offset: number): void =>
-      writeCursor(cursorFile, { version: getHudVersion(), ino: stat.ino, offset, state: parser.save() });
+      writeCursor(cursorFile, { version: getHudVersion(), ino: stat.ino, offset, fingerprint: fingerprint(file, offset), state: parser.save() });
     const cursor = readCursor(cursorFile);
     if (cursor && (await resumes(file, stat, cursor))) {
       try {

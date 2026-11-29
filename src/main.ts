@@ -1,4 +1,4 @@
-import { ask, finish, open, type Ask, type Output, type Paths, type Probe } from "./channel.ts";
+import { ask, finish, open, type Ask, type Input, type Output, type Paths, type Probe } from "./channel.ts";
 import { getUsageFromStdin, isContextUnreported } from "./stdin.ts";
 import { addSubagentEfforts, parseTranscript } from "./transcript.ts";
 import { renderLines } from "./render/index.ts";
@@ -117,29 +117,35 @@ function problemLine(problems: string[], columns: number | null): string[] {
   return [truncateToWidth(`${truncateToWidth(line, Math.max(1, columns - FIX.length))}${FIX}`, columns)];
 }
 
-export async function main(): Promise<void> {
-  const input = await open();
+/**
+ * One render, or one subcommand, for `input`. Caged logic answers hud.mjs with it; the fork's in-process
+ * path (hud.mjs under Bun with CLAUDE_HUD_IN_PROCESS=1) calls it directly with the collector's probes.
+ */
+export async function respond(input: Input, ask: Ask): Promise<Output> {
   try {
     const loaded = loadConfigFiles(input.paths);
     setLanguage(loaded.config.language);
     if (input.command) {
       // Loaded only for a subcommand, so a render doesn't pay for it.
       const { runCommand } = await import("./commands.ts");
-      finish(await runCommand(input, loaded, renderStdin, ask));
-      return;
+      return await runCommand(input, loaded, renderStdin, ask);
     }
     const { stdin, paths, now } = input;
     if (!stdin) {
       // Setup runs the command without input to check that it starts.
-      finish({ lines: [t("init.initializing"), ...(process.platform === "darwin" ? [t("init.macosNote")] : [])] });
-      return;
+      return { lines: [t("init.initializing"), ...(process.platform === "darwin" ? [t("init.macosNote")] : [])] };
     }
     const columns = getTerminalWidth();
     const output = await renderStdin(stdin, loaded.config, { ask, files: true, paths, dataDir: paths.data, now, columns });
-    finish({ ...output, lines: [...output.lines, ...problemLine(loaded.problems, columns)] });
+    return { ...output, lines: [...output.lines, ...problemLine(loaded.problems, columns)] };
   } catch (error) {
-    finish({ lines: [`[claude-hud] Error: ${error instanceof Error ? error.message : "Unknown error"}. Type /hud to fix it.`], failed: true });
+    return { lines: [`[claude-hud] Error: ${error instanceof Error ? error.message : "Unknown error"}. Type /hud to fix it.`], failed: true };
   }
 }
 
-await main();
+export async function main(): Promise<void> {
+  finish(await respond(await open(), ask));
+}
+
+// The in-process path imports this file for `respond` and must not also read the cage's channel.
+if (!process.env.CLAUDE_HUD_IN_PROCESS) await main();

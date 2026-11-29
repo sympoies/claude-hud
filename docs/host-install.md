@@ -10,8 +10,12 @@ cost, duration, speed and effort lines missing. That failure is easy to miss.
 
 ## 1. Install Node and bun
 
-The HUD logic runs on Node 22.18 or newer even when bun launches it, so
-`node` must be on the host's `PATH`.
+Upstream runs the HUD logic in a caged Node 22.18+ process even when bun
+launches it, which costs about three times the CPU of the old single process
+on every refresh. The command in step 3 therefore sets `CLAUDE_HUD_IN_PROCESS=1`,
+which makes bun render in its own process (see "Fork-only in-process render"
+in [AGENTS.md](../AGENTS.md)). `node` is still needed on the host's `PATH` for
+the `/hud` skill's subcommands, which always run caged.
 
 - macOS: `brew install bun` (homebrew-core).
 - Linux: the distribution's bun or the Homebrew-on-Linux formula, so that
@@ -37,7 +41,7 @@ In `~/.claude/settings.json`, and in every per-account settings file if
 {
   "statusLine": {
     "type": "command",
-    "command": "bash -c 'cols=$(stty size </dev/tty 2>/dev/null | awk '\"'\"'{print $2}'\"'\"'); export COLUMNS=$(( ${cols:-120} > 4 ? ${cols:-120} - 4 : 1 )); exec \"<BUN>\" --env-file /dev/null \"$HOME/Project/sympoies/claude-hud/src/index.ts\"'"
+    "command": "bash -c 'cols=$(stty size </dev/tty 2>/dev/null | awk '\"'\"'{print $2}'\"'\"'); export COLUMNS=$(( ${cols:-120} > 4 ? ${cols:-120} - 4 : 1 )); exec env CLAUDE_HUD_IN_PROCESS=1 \"<BUN>\" --env-file /dev/null \"$HOME/Project/sympoies/claude-hud/src/index.ts\"'"
   }
 }
 ```
@@ -73,7 +77,7 @@ then copy it to each host.
 
 ```sh
 echo '{"model":{"display_name":"Opus"},"workspace":{"current_dir":"'"$PWD"'"}}' \
-  | bun --env-file /dev/null src/index.ts
+  | CLAUDE_HUD_IN_PROCESS=1 bun --env-file /dev/null src/index.ts
 ```
 
 This prints the model and a context bar. In a live session, the usage bar
