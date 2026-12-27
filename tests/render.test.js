@@ -236,6 +236,13 @@ test('remaining usage says left and keeps an exhausted window and its neighbour 
   assert.match(lines(ctx({ usageData: usage({ fiveHour: 100 }) }))[1], /Usage ⚠ Limit reached/, 'percent mode keeps the limit notice');
 });
 
+test('remaining usage does not make up a window the account does not report', () => {
+  const config = { display: { usageValue: 'remaining', usageCompact: true, sevenDayThreshold: 0 } };
+  const [, line] = lines(ctx({ usageData: usage({ fiveHour: null, sevenDay: 0 }), config }));
+  assert.match(line, /7d: 100% left/);
+  assert.doesNotMatch(line, /5h/);
+});
+
 test('the standard host configuration labels quota as left without touching the context text', () => {
   const host = JSON.parse(readFileSync(new URL('../docs/host-config.json', import.meta.url), 'utf8'));
   const [, line] = lines(ctx({ config: host, usageData: usage({ fiveHour: 20, sevenDay: 10 }) }));
