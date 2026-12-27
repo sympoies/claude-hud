@@ -87,6 +87,12 @@ export interface AgentEntry {
   effort?: string;
 }
 
+/** A subagent or workflow this session launched that has not finished, for the running counts. */
+export interface OpenTask {
+  kind: 'agent' | 'workflow';
+  startTime: Date;
+}
+
 export interface TodoItem {
   content: string;
   status: 'pending' | 'in_progress' | 'completed';
@@ -158,12 +164,17 @@ export interface TranscriptData {
    */
   mcpErrors: string[];
   agents: AgentEntry[];
+  // Every agent and workflow still running, however many have launched since; `agents` keeps only
+  // the latest few for the activity line. Drives display.showAgentCount and showWorkflowCount.
+  openTasks?: OpenTask[];
   todos: TodoItem[];
   sessionStart?: Date;
   // Last assistant response of any kind, subagents included. Drives the
   // last-response element.
   lastAssistantResponseAt?: Date;
   sessionTokens?: SessionTokenUsage;
+  // Usage of the latest turn: every response since the last prompt.
+  lastTurnTokens?: SessionTokenUsage;
   // Number of compact_boundary entries (manual /compact or auto compaction)
   // with a valid timestamp seen in the transcript.
   compactionCount?: number;

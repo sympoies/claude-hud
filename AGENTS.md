@@ -32,8 +32,9 @@ configuration or offered upstream without changing its meaning.
 - Capacity palette: the number and bar take a fixed colour keyed on capacity
   left (cyan-green at 80% or more, then green, sand, orange, red, and gray when
   empty), matching the maintainer's companion capacity meter. It replaces the
-  used-share colours and `colors.usage*` in this mode only. The pace marker
-  keeps its own colour.
+  used-share colours, `colors.usage*` and the `display.usage*Threshold` colour
+  bands (caution, warning, critical) in this mode only. The pace marker keeps
+  its own colour.
 - Exhaustion: the single-line limit notice is not used. An exhausted window
   stays visible as `0% left` with its warning and reset time, and the other
   window keeps its own number, so no remaining capacity is hidden. Percentages

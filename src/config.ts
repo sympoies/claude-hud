@@ -12,7 +12,7 @@ const MAX_CONFIG_FILE_BYTES = 64 * 1024;
 const MAX_CONFIG_NESTING_DEPTH = 8;
 const UNSAFE_CONFIG_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 
-const LANGUAGES = ['en', 'zh', 'zh-Hans', 'zh-Hant', 'zh-TW'] as const satisfies readonly Language[];
+const LANGUAGES = ['en', 'zh', 'zh-Hans', 'zh-Hant', 'zh-TW', 'pt-BR'] as const satisfies readonly Language[];
 const LINE_LAYOUTS = ['compact', 'expanded'] as const;
 const PATH_LEVELS = [1, 2, 3, 'full'] as const;
 const CONTEXT_VALUE_MODES = ['percent', 'tokens', 'remaining', 'both'] as const;
@@ -23,6 +23,7 @@ const MODEL_FORMATS = ['full', 'compact', 'short'] as const;
 const MODEL_SOURCES = ['auto', 'stdin', 'transcript'] as const;
 const EFFORT_FORMATS = ['full', 'symbol', 'text'] as const;
 const TIME_FORMATS = ['relative', 'absolute', 'both', 'elapsed', 'elapsedAndAbsolute'] as const;
+const PROMPT_CACHE_FORMATS = ['absolute', 'relative'] as const;
 const HOUR_CYCLES = ['auto', 'h11', 'h12', 'h23', 'h24'] as const;
 const CUSTOM_LINE_POSITIONS = ['first', 'last'] as const;
 const ADDED_DIRS_LAYOUTS = ['inline', 'line'] as const;
@@ -46,6 +47,7 @@ const ELEMENTS = [
   'sessionTime',
   'sessionTokens',
   'cost',
+  'compactions',
 ] as const;
 
 // Orderable segments of the first line, shared by the expanded and compact layouts.
@@ -60,6 +62,9 @@ const FIRST_LINE_SEGMENTS = [
   'cost',
   'speed',
   'auth',
+  'compactions',
+  'agentCount',
+  'workflowCount',
 ] as const;
 
 export type LineLayoutType = typeof LINE_LAYOUTS[number];
@@ -86,6 +91,7 @@ export interface HudColorOverrides {
   usage: HudColorValue;
   warning: HudColorValue;
   usageWarning: HudColorValue;
+  usageCaution: HudColorValue;
   critical: HudColorValue;
   model: HudColorValue;
   project: HudColorValue;
@@ -97,9 +103,10 @@ export interface HudColorOverrides {
   barEmpty: string;
 }
 
-// sessionTokens and cost are left out so they keep their built-in place (the tokens summary's
-// last line, cost on the first line) until they're placed.
-export const DEFAULT_ELEMENT_ORDER: HudElement[] = ELEMENTS.filter(element => element !== 'sessionTokens' && element !== 'cost');
+// sessionTokens, cost and compactions are left out so they keep their built-in place (the tokens
+// summary's and the compactions count's last lines, cost on the first line) until they're placed.
+const PLACED_ON_REQUEST: readonly HudElement[] = ['sessionTokens', 'cost', 'compactions'];
+export const DEFAULT_ELEMENT_ORDER: HudElement[] = ELEMENTS.filter(element => !PLACED_ON_REQUEST.includes(element));
 export const DEFAULT_MERGE_GROUPS: HudElement[][] = [['context', 'usage']];
 // Empty keeps each renderer's native order until the user moves a segment.
 export const DEFAULT_PROJECT_LINE_ORDER: FirstLineSegment[] = [];
@@ -120,6 +127,7 @@ export interface HudConfig {
     showFileStats: boolean;
     showWorktree: boolean;
     branchOverflow: GitBranchOverflowMode;
+    protectedBranches: string[];
     pushWarningThreshold: number;
     pushCriticalThreshold: number;
   };
@@ -175,18 +183,25 @@ export interface HudConfig {
     showAgentEffort: boolean;
     showMemoryUsage: boolean;
     showPromptCache: boolean;
+    promptCacheFormat: typeof PROMPT_CACHE_FORMATS[number];
     showCacheHitRate: boolean;
     showSessionTokens: boolean;
+    showLastTurnTokens: boolean;
     showOutputStyle: boolean;
     showSessionStartDate: boolean;
     showLastResponseAt: boolean;
     showCompactions: boolean;
+    showAgentCount: boolean;
+    showWorkflowCount: boolean;
     mergeGroups: HudElement[][];
     // Elements pushed to the right edge of a merged line, when it fits and the width is known.
     rightAlign: HudElement[];
     contextWarningThreshold: number;
     contextCriticalThreshold: number;
     usageThreshold: number;
+    usageCautionThreshold: number;
+    usageWarningThreshold: number;
+    usageCriticalThreshold: number;
     sevenDayThreshold: number;
     environmentThreshold: number;
     externalUsagePath: string;
@@ -226,6 +241,7 @@ export const DEFAULT_CONFIG: HudConfig = {
     showFileStats: false,
     showWorktree: false,
     branchOverflow: 'truncate',
+    protectedBranches: [],
     pushWarningThreshold: 0,
     pushCriticalThreshold: 0,
   },
@@ -277,17 +293,24 @@ export const DEFAULT_CONFIG: HudConfig = {
     showAgentEffort: false,
     showMemoryUsage: false,
     showPromptCache: false,
+    promptCacheFormat: 'absolute',
     showCacheHitRate: false,
     showSessionTokens: false,
+    showLastTurnTokens: false,
     showOutputStyle: false,
     showSessionStartDate: false,
     showLastResponseAt: false,
     showCompactions: false,
+    showAgentCount: false,
+    showWorkflowCount: false,
     mergeGroups: DEFAULT_MERGE_GROUPS.map(group => [...group]),
     rightAlign: [],
     contextWarningThreshold: 70,
     contextCriticalThreshold: 85,
     usageThreshold: 0,
+    usageCautionThreshold: 0,
+    usageWarningThreshold: 75,
+    usageCriticalThreshold: 90,
     sevenDayThreshold: 80,
     environmentThreshold: 0,
     externalUsagePath: '',
@@ -312,6 +335,7 @@ export const DEFAULT_CONFIG: HudConfig = {
     usage: 'brightBlue',
     warning: 'yellow',
     usageWarning: 'brightMagenta',
+    usageCaution: 'yellow',
     critical: 'red',
     model: 'cyan',
     project: 'yellow',
@@ -353,6 +377,16 @@ const names = (known: readonly unknown[], nonEmpty: boolean): Rule => rule(`a li
   const kept = [...new Set(value.filter(item => known.includes(item)))];
   return kept.length > 0 || !nonEmpty ? kept : fallback;
 });
+
+// Branch names, each trimmed and kept once; anything else is dropped.
+const branchNames = rule('a list of branch names', (value, fallback) => {
+  if (!Array.isArray(value)) return fallback;
+  const kept = value
+    .filter((item): item is string => typeof item === 'string')
+    .map(item => truncateString(sanitizeDisplayText(item).trim(), 100, ''))
+    .filter(Boolean);
+  return [...new Set(kept)].slice(0, 20);
+}, true);
 
 // Groups need two or more known elements, and an element joins at most one group.
 const mergeGroups = rule(`a list of groups, each 2 or more of ${list(ELEMENTS)}, each element in one group`, (value, fallback) => {
@@ -403,6 +437,7 @@ const RULES: Record<string, Rule> = {
   'elementOrder': names(ELEMENTS, true),
   'projectLineOrder': names(FIRST_LINE_SEGMENTS, false),
   'gitStatus.branchOverflow': oneOf(GIT_BRANCH_OVERFLOW_MODES),
+  'gitStatus.protectedBranches': branchNames,
   'gitStatus.pushWarningThreshold': floorAtLeastZero,
   'gitStatus.pushCriticalThreshold': floorAtLeastZero,
   'display.addedDirsLayout': oneOf(ADDED_DIRS_LAYOUTS),
@@ -419,6 +454,9 @@ const RULES: Record<string, Rule> = {
   'display.contextWarningThreshold': clamp(0, 100),
   'display.contextCriticalThreshold': clamp(0, 100),
   'display.usageThreshold': clamp(0, 100),
+  'display.usageCautionThreshold': clamp(0, 100),
+  'display.usageWarningThreshold': clamp(0, 100),
+  'display.usageCriticalThreshold': clamp(0, 100),
   'display.sevenDayThreshold': clamp(0, 100),
   'display.environmentThreshold': clamp(0, 100),
   'display.externalUsagePath': usagePath,
@@ -431,6 +469,7 @@ const RULES: Record<string, Rule> = {
   'display.customLine': text(80),
   'display.customLinePosition': oneOf(CUSTOM_LINE_POSITIONS),
   'display.timeFormat': oneOf(TIME_FORMATS),
+  'display.promptCacheFormat': oneOf(PROMPT_CACHE_FORMATS),
   'display.hourCycle': oneOf(HOUR_CYCLES),
   'display.advisorOverride': text(80),
   'display.autoCompactWindow': rule('a positive whole number, or null', (value) => (Number.isInteger(value) && (value as number) > 0 ? value : null)),

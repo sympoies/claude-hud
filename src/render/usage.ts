@@ -3,7 +3,7 @@ import { t } from '../i18n/index.ts';
 import { isLimitReached } from '../types.ts';
 import { FIVE_HOUR_WINDOW_MS, SEVEN_DAY_WINDOW_MS, resolveUsagePaces, type UsagePace } from '../usage-pace.ts';
 import type { Frame, Layout } from './frame.ts';
-import { critical, formatQuotaPercent, label, quotaBar } from './colors.ts';
+import { critical, formatQuotaPercent, label, quotaBar, quotaThresholds } from './colors.ts';
 import { barLabel, type LabelAlign } from './labels.ts';
 import { formatResetTime, formatWindowTime, limitTimeFormat, wallClock } from './time.ts';
 
@@ -28,7 +28,8 @@ function formatWindow(f: Frame, layout: Layout, w: UsageWindow, align: LabelAlig
   const remaining = display?.usageValue === 'remaining';
   // Remaining mode keeps an exhausted window's `0% left`, so it carries its own warning.
   const exhausted = remaining && w.percent === 100 ? ` ${critical(`⚠ ${t('status.limitReached')}`, colors)}` : '';
-  const percent = formatQuotaPercent(w.percent, colors, display?.usageValue ?? 'percent', w.pace) + exhausted;
+  const thresholds = quotaThresholds(display);
+  const percent = formatQuotaPercent(w.percent, colors, display?.usageValue ?? 'percent', w.pace, thresholds) + exhausted;
   const reset = formatWindowTime(w.resetAt, w.windowMs, timeFormat, wallClock(display), f.now);
 
   if (display?.usageCompact) {
@@ -46,7 +47,7 @@ function formatWindow(f: Frame, layout: Layout, w: UsageWindow, align: LabelAlig
     const barReset = layout === 'compact' && timeFormat === 'relative' && reset
       ? `${reset} / ${w.durationLabel ?? w.label}`
       : resetText;
-    const body = `${quotaBar(w.percent, f.barWidth, colors, w.pace, display?.usageValue)} ${percent}${barReset ? ` (${barReset})` : ''}`;
+    const body = `${quotaBar(w.percent, f.barWidth, colors, w.pace, thresholds, display?.usageValue)} ${percent}${barReset ? ` (${barReset})` : ''}`;
     return w.forceLabel ? `${styledLabel} ${body}` : body;
   }
   return `${styledLabel} ${percent}${resetText ? ` (${resetText})` : ''}`;
@@ -114,6 +115,9 @@ export function usageParts(f: Frame, layout: Layout, align: LabelAlign = {}): st
     resetAt: usage.fiveHourResetAt,
     windowMs: FIVE_HOUR_WINDOW_MS,
     pace: paces.fiveHour,
+    // Name the 5h bar when another window sits beside it. Compact already names it after the
+    // reset time, and stacked rows keep their labels aligned.
+    forceLabel: !compact && !align.align && (paces.showSevenDay || scoped.length > 0),
   }, align);
   const sevenDay = (): string => formatWindow(f, layout, {
     label: display?.usageCompact ? '7d' : t('label.weekly'),

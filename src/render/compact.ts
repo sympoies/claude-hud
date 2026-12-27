@@ -7,7 +7,7 @@ import { contextBarAndValue, tokenBreakdown } from './context.ts';
 import { cacheHitRateLine, promptCacheLine, sessionTimeLine } from './lines.ts';
 import { orderParts } from './order.ts';
 import {
-  advisorPart, authPart, compactionsPart, configCountParts, costPart, customLinePart, durationPart, extraPart,
+  advisorPart, agentCountPart, authPart, compactionsPart, configCountParts, costPart, customLinePart, durationPart, extraPart, workflowCountPart,
   modelBadge, projectParts, sessionNamePart, sessionTokensSummary, speedPart, versionPart, type Part,
 } from './parts.ts';
 import { usageParts } from './usage.ts';
@@ -33,8 +33,8 @@ function sessionLine(f: Frame): string {
   add(versionPart(f), 'version');
   configCountParts(f).forEach((part) => add(part));
   (usageParts(f, 'compact') ?? []).forEach((part) => add(part));
-  if (f.config?.display?.showSessionTokens) add(sessionTokensSummary(f, `${t('format.tok')}:`));
-  add(compactionsPart(f));
+  add(sessionTokensSummary(f, `${t('format.tok')}:`));
+  add(compactionsPart(f), 'compactions');
   add(advisorPart(f), 'advisor');
   add(durationPart(f), 'duration');
   add(sessionTimeLine(f));
@@ -43,6 +43,8 @@ function sessionLine(f: Frame): string {
   add(costPart(f), 'cost');
   add(speedPart(f), 'speed');
   add(extraPart(f), 'extra');
+  add(agentCountPart(f), 'agentCount');
+  add(workflowCountPart(f), 'workflowCount');
   add(authPart(f), 'auth');
   add(customLinePart(f, 'last'));
   const line = orderParts(parts, f.config?.projectLineOrder ?? DEFAULT_PROJECT_LINE_ORDER).join(' | ');
