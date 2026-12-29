@@ -1,0 +1,6 @@
+[review_handoff]
+supervisors = [
+  "role:steward",
+  # delivery steward 2 (2026-12-29)
+  "sha256:9ebd37e89a212ea0b3073a4d8b76592b789dd81dd66ee1703258d91b3506a188",
+]
