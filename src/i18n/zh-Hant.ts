@@ -1,4 +1,4 @@
-import type { Messages } from "./types.js";
+import type { Messages } from "./types.ts";
 
 export const zhHant: Messages = {
   // Labels
@@ -7,16 +7,20 @@ export const zhHant: Messages = {
   "label.weekly": "本週",
   "label.approxRam": "記憶體",
   "label.promptCache": "快取",
+  "label.cacheHitRate": "快取命中",
   "label.rules": "規則",
   "label.hooks": "Hook",
-  "label.estimatedCost": "估算",
   "label.cost": "費用",
   "label.today": "今日",
+  "label.week": "本週",
   "label.tokens": "Token",
+  "label.lastTurn": "上一輪",
   "label.sessionStarted": "開始",
   "label.lastReply": "上次回覆",
   "label.advisor": "顧問",
   "label.compactions": "壓縮次數",
+  "label.agents": "代理",
+  "label.workflows": "工作流",
 
   // Status
   "status.limitReached": "已達上限",
@@ -35,6 +39,7 @@ export const zhHant: Messages = {
   "format.tokPerSec": "tok/s",
   "format.justNow": "剛剛",
   "format.relativeTime": "{value} 前",
+  "format.elapsed": "已過 {value}%",
 
   // Init
   "init.initializing": "[claude-hud] 正在初始化...",

@@ -1,152 +1,61 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code when working with this repository.
+Repository-wide fork and safety policy lives in [`AGENTS.md`](AGENTS.md); this
+file and [`ARCHITECTURE.md`](ARCHITECTURE.md) remain the build and architecture
+reference inherited from the upstream project.
 
-Repository-wide fork and safety policy lives in [`AGENTS.md`](AGENTS.md);
-this file remains the build and architecture reference inherited from the
-upstream project.
+Claude HUD is a Claude Code plugin: a [status line](https://code.claude.com/docs/en/statusline) command that prints a two-line HUD (model, project, git, context, usage), plus opt-in lines for tools, agents, todos, and more.
 
-## Project Overview
-
-Claude HUD is a Claude Code plugin that displays a real-time multi-line statusline. It shows context health, tool activity, agent status, and todo progress.
-
-## Build Commands
+## Commands
 
 ```bash
-npm ci               # Install dependencies
-npm run build        # Build TypeScript to dist/
-
-# Test with sample stdin data
-echo '{"model":{"display_name":"Opus"},"context_window":{"current_usage":{"input_tokens":45000},"context_window_size":200000}}' | node dist/index.js
+npm ci
+npm test                           # node --test; there is no build
+npm test -- tests/auth.test.js     # one file; plain `node --test` skips tests/clean-env.js
+npm run typecheck                  # tsc, noEmit
+npm run test:update-snapshots      # regenerate tests/golden/expected.txt after an intended output change
+echo '{"model":{"display_name":"Opus"},"context_window":{"used_percentage":45,"context_window_size":200000}}' | node hud.mjs
+node hud.mjs doctor                # the /hud skill's subcommands: doctor, schema, preview, set, report, install
+node verify/run.mjs corpus escape arch   # some of the owner's checks that gate every PR (verify.yml runs all of them)
 ```
 
-## Architecture
+## The line
 
-### Data Flow
+Logic is everything in `src/`. It runs caged and holds no capabilities. The owner's files below hold them, and logic can't change them. `ARCHITECTURE.md` draws the line and one render, and is itself a test. Your side of the line is the `AGENT` list at the top of `maintainer/act.mjs`.
 
-```
-Claude Code → stdin JSON → parse → render lines → stdout → Claude Code displays
-           ↘ transcript_path → parse JSONL → tools/agents/todos
-```
+- `hud.mjs`: Node gate, stdin, `runCage` (the one way logic runs, for renders, subcommands and every check), the terminal filter, the heartbeat, subcommand dispatch. It runs Node: the cage, or, under Bun, the whole run.
+- `collector.mjs`: the only code that runs a program other than Node (`git`, `jj`, `vm_stat`, `taskkill`, the extra command), and the only code that works out a path. It writes the HUD's own files (`config.json` for `set`, the heartbeat, `stripped/`). Logic picks probes by name and reads files only from the `paths` it is given (`logicPaths`), which are exactly its read grants.
+- `fence.mjs`: the import allow list, deleted globals, and the loader for `stripped/`.
+- `install.mjs`: `hud install`, which writes `statusLine` in the user's `settings.json` and copies the launcher.
+- `scripts/statusline.mjs`: the launcher `hud install` copies; it runs the newest installed version through `dist/index.js` or `src/index.ts`.
+- `skills/hud/SKILL.md`: the `/hud` skill. Its list of subcommands Claude may run without asking is a capability too.
 
-**Transcript cost**: `transcript.ts` parses the JSONL incrementally. It keeps the derived parser state in a per-transcript cache under the HUD plugin directory (`transcript-cache/`), together with the byte offset of the last complete line, and a refresh reads only the bytes appended since. A truncated, rotated or corrupt file, or a cache version change, rebuilds from byte zero; so does an in-place rewrite, which a fingerprint of the bytes before the offset detects (the whole prefix up to 1 MiB, evenly spaced windows beyond that, so a rewrite of a large file that leaves every sampled window intact is the accepted blind spot). An unfinished last line is never committed. Entries are private (0600), written atomically, bounded in total size (an entry that alone exceeds the bound is not saved), and swept when their transcript disappears. A cache directory or sweep marker that is a symlink is refused.
+Logic may write only `data/`. It must never be able to write anything it later runs: its code is stripped of types once, by Node's own `stripTypeScriptTypes`, into `stripped/` beside `data/`, which the collector writes and logic only reads. There is no compile cache logic can write. `verify/lib/escape-probe.mjs` is the list of things logic must not do. It is owner-owned: when you find a new way out, describe it in an issue.
 
-**Key insight**: The statusline is invoked by Claude Code after each interaction (new assistant message, `/compact` finishing, permission-mode changes, vim-mode toggles), debounced at 300ms — not on a fixed polling loop. Each invocation:
-1. Receives JSON via stdin (model, context, tokens - native accurate data)
-2. Parses the transcript JSONL file for tools, agents, and todos
-3. Renders multi-line output to stdout
-4. Claude Code displays all lines
+## How a render works
 
-### Data Sources
+Claude Code runs the command after each message, `/compact`, a mode change, a rate-limit reset, or a prompt-cache expiry (debounced 300ms), plus on `refreshInterval` if set. Each run is a fresh pair of processes:
 
-**Native from stdin JSON** (accurate, no estimation):
-- `model.display_name` - Current model
-- `context_window.current_usage` - Token counts
-- `context_window.context_window_size` - Max context
-- `transcript_path` - Path to session transcript
+1. `hud.mjs` reads the payload. `stdin.ts` targets Claude Code ≥ 2.1.260 and trusts its fields (`version`, `cost`, `prompt_cache`, `session_name`, `output_style`, `workspace.repo`, `rate_limits`) instead of deriving them.
+2. `config.ts` loads `plugins/claude-hud/config.json` plus the per-directory `claude-hud.json` override. `DEFAULT_CONFIG` holds the defaults and a rules table validates each key; `schema.ts` describes each key for `hud schema`. A bad value shows one line ending in `/hud`.
+3. `main.ts` gathers only what enabled elements need, in parallel: the transcript (`transcript.ts`), git or jj answers (`git.ts`, `jj.ts` parse what the collector ran), the extra command, memory, auth, config counts, the usage snapshot, the cost ledger, and speed state.
+4. `render/` turns that into lines without I/O. Each element has one implementation in `parts.ts`, `context.ts`, `usage.ts`, `vcs.ts`, `lines.ts`, and `activity.ts`. `expanded.ts` and `compact.ts` only arrange those parts, and `ansi.ts` measures and wraps.
 
-**From transcript JSONL parsing**:
-- `tool_use` blocks → tool name, input, start time
-- `tool_result` blocks → completion, duration
-- Running tools = `tool_use` without matching `tool_result`
-- `TodoWrite` calls → todo list
-- `Task` calls → agent info
+`commands.ts` runs the subcommands the `/hud` skill (`skills/hud/SKILL.md`) uses. The skill pre-approves only the read-only ones; `set` and `install` go through Claude Code's permission prompt.
 
-**From config files**:
-- MCP count from `~/.claude/settings.json` (mcpServers)
-- Hooks count from `~/.claude/settings.json` (hooks)
-- Rules count from CLAUDE.md files
+## Invariants
 
-**From Claude Code stdin rate limits**:
-- `rate_limits.five_hour.used_percentage` - 5-hour subscriber usage percentage
-- `rate_limits.five_hour.resets_at` - 5-hour reset timestamp
-- `rate_limits.seven_day.used_percentage` - 7-day subscriber usage percentage
-- `rate_limits.seven_day.resets_at` - 7-day reset timestamp
+- The default HUD is two lines. New display is opt-in; see the scope section of CONTRIBUTING.md.
+- Text from stdin, the transcript, git, or config is untrusted terminal input. Sanitize it (`utils/sanitize.ts`) before it's printed.
+- Rendering is pure: the clock is sampled once by `hud.mjs` and terminal width once in `renderLines`.
+- `tests/golden.test.js` pins end-to-end output. An output change must show up as a reviewed diff to `tests/golden/expected.txt`.
+- `tests/corpus/*.json` are fixtures for `verify/corpus.check.mjs`. Add new ones; never edit, rename or delete one. Only the owner can, by writing or approving that exact change, when a case itself was wrong. A case's `facts` are the probes' recorded answers, so git and jj states replay without running either.
+- Imports end in `.ts`, and only erasable TypeScript is allowed (`erasableSyntaxOnly`), because users run the source.
+- Every key in `DEFAULT_CONFIG` has a description in `schema.ts`; `tests/commands.test.js` enforces it.
+- `dist/index.js` and `src/index.ts` are the stubs every launcher imports, the one `hud install` copies today included. Keep them, and keep the `version` fields: launchers find installs by version folder.
 
-### File Structure
+## Setup
 
-```
-src/
-├── index.ts             # Entry point
-├── stdin.ts             # Parse Claude's JSON input
-├── transcript.ts        # Parse transcript JSONL
-├── config-reader.ts     # Read MCP/rules configs
-├── config.ts            # Load/validate user config
-├── git.ts               # Git status (branch, dirty, ahead/behind)
-├── cost.ts              # Cost estimation (native stdin cost preferred)
-├── effort.ts            # Thinking effort parsing
-├── external-usage.ts    # External usage snapshot fallback / balance_label
-├── speed-tracker.ts     # Output speed tracking
-├── context-cache.ts     # Context/usage caching across invocations
-├── memory.ts            # System memory stats
-├── claude-config-dir.ts # Resolve the Claude config directory
-├── constants.ts         # Shared constants
-├── debug.ts             # Debug logging
-├── extra-cmd.ts         # Run an optional user command for a custom label
-├── version.ts           # Plugin version handling
-├── i18n/                # HUD label translations (en, zh-Hans)
-├── utils/               # Shared helpers
-├── types.ts             # TypeScript interfaces
-└── render/
-    ├── index.ts             # Main render coordinator
-    ├── session-line.ts      # Compact mode: single line with all info
-    ├── tools-line.ts        # Tool activity (opt-in)
-    ├── skills-mcp-line.ts   # Skills & MCP activity (opt-in)
-    ├── agents-line.ts       # Agent status (opt-in)
-    ├── todos-line.ts        # Todo progress (opt-in)
-    ├── colors.ts            # ANSI color helpers
-    ├── width.ts             # Terminal width / CJK-aware measurement
-    ├── format-reset-time.ts # Usage reset time formatting
-    └── lines/
-        ├── index.ts         # Barrel export
-        ├── project.ts       # Model bracket + project + git (+ advisor)
-        ├── identity.ts      # Context bar
-        ├── usage.ts         # Usage bar (merged with context by default)
-        ├── environment.ts   # Config counts (opt-in)
-        ├── advisor.ts       # Advisor model label (opt-in)
-        ├── cost.ts          # Session cost display
-        ├── prompt-cache.ts  # Prompt cache countdown
-        ├── memory.ts        # Memory usage display
-        ├── session-time.ts  # Session duration / timestamps
-        ├── session-tokens.ts # Session token totals
-        ├── added-dirs.ts    # /add-dir workspace directories
-        └── label-align.ts   # Label column alignment
-```
+`hud install` copies `scripts/statusline.mjs` to `<config dir>/plugins/claude-hud/` and points `statusLine.command` at it, with the absolute path of the Node running it. The launcher runs the newest installed version, so plugin updates never need setup again. Plugins can't set `statusLine` themselves, so this step writes the user's `settings.json`.
 
-### Output Format (default expanded layout)
-
-```
-[Opus] │ my-project git:(main*)
-Context █████░░░░░ 45% │ Usage ██░░░░░░░░ 25% (1h 30m / 5h)
-```
-
-Lines 1-2 always shown. Additional lines are opt-in via config:
-- Tools line (`showTools`): ◐ Edit: auth.ts | ✓ Read ×3
-- Skills/MCP lines (`showSkills` / `showMcp`): active Skill invocations and MCP servers; when the Skills line is enabled, Skill-tool entries are suppressed from the tools line
-- Agents line (`showAgents`): ◐ explore [haiku]: Finding auth code
-- Todos line (`showTodos`): ▸ Fix authentication bug (2/5)
-- Environment line (`showConfigCounts`): 2 CLAUDE.md | 4 rules
-- Advisor label (`showAdvisor`): inlined on the project line, e.g. `Advisor: Opus 4.7`
-
-### Context Thresholds
-
-| Threshold | Color | Action |
-|-----------|-------|--------|
-| <70% | Green | Normal |
-| 70-85% | Yellow | Warning |
-| >85% | Red | Show token breakdown |
-
-## Plugin Configuration
-
-The plugin manifest is in `.claude-plugin/plugin.json` (metadata only - name, description, version, author).
-
-**StatusLine configuration** must be added to the user's `~/.claude/settings.json` via `/claude-hud:setup`.
-
-The setup command adds an auto-updating command that finds the latest installed version at runtime.
-
-Note: `statusLine` is NOT a valid plugin.json field. It must be configured in settings.json after plugin installation. Updates are automatic - no need to re-run setup.
-
-## Dependencies
-
-- **Runtime**: Node.js 18+ or Bun
-- **Build**: TypeScript 5, ES2022 target, NodeNext modules
+Runtime: Node.js 22.18+. Bun can launch the HUD, which hands the run to Node.

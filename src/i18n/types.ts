@@ -5,16 +5,20 @@ export type MessageKey =
   | "label.weekly"
   | "label.approxRam"
   | "label.promptCache"
+  | "label.cacheHitRate"
   | "label.rules"
   | "label.hooks"
-  | "label.estimatedCost"
   | "label.cost"
   | "label.today"
+  | "label.week"
   | "label.tokens"
+  | "label.lastTurn"
   | "label.sessionStarted"
   | "label.lastReply"
   | "label.advisor"
   | "label.compactions"
+  | "label.agents"
+  | "label.workflows"
   // Status
   | "status.limitReached"
   | "status.allTodosComplete"
@@ -31,10 +35,11 @@ export type MessageKey =
   | "format.tokPerSec"
   | "format.justNow"
   | "format.relativeTime"
+  | "format.elapsed"
   // Init
   | "init.initializing"
   | "init.macosNote";
 
 export type Messages = Record<MessageKey, string>;
 
-export type Language = "en" | "zh" | "zh-Hans" | "zh-Hant" | "zh-TW";
+export type Language = "en" | "zh" | "zh-Hans" | "zh-Hant" | "zh-TW" | "pt-BR";
